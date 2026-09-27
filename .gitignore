@@ -10,3 +10,7 @@ selected_results/
 请求表单.txt
 CLAUDE.md
 index.html
+.venv/
+gui_preview*.png
+__pycache__/
+gui_target_details.json

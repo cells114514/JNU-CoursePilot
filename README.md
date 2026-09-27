@@ -158,6 +158,30 @@ python export_schedule_excel.py
 - `msg = "未查询到登录信息"`：登录态失效，先重新运行 `get_cookies.py`。
 - `code = "302"` 且提示"身份不一致"：通常与登录态异常有关，优先重新获取 cookies/token。
 
+## 桌面界面（GUI · Beta）
+
+Windows 桌面 GUI 目前为 Beta 版本，整合了登录、课程查询、目标配置、选课提交、已选查询和课表导出：
+
+```bash
+pip install -r requirements-gui.txt
+python gui.py
+```
+
+界面包含「准备」「找课」「目标与运行」「已选与课表」四页：
+
+1. 在「准备」页打开 Chrome，手动登录选课系统后，返回界面点击「完成登录并验证」。如果自动识别学号或 token 失败，可填写备用值再试。已有凭据也可以点击「验证已保存的会话」。
+2. 在「找课」页选择批次、课程类别和关键词，点击「查询在线课程」。结果保存到 `query_results/`，并可加入目标列表。
+3. 在「目标与运行」页填写教学班 ID 和对应的选课批次。点击「开始提交」后才会发送真实选课请求；可以暂停或停止。轮次未开放时等待，轮次结束后停止；接口接受后会查询已选结果核实。请求中的 `isMajor=1`、`campus=1`、`teachingClassType=QXKC` 沿用 `jwxk.py` 的固定值。
+4. 在「已选与课表」页点击「在线刷新已选」，再按周查看课表或生成 PDF、Excel。
+
+目标的教学班 ID → 批次码仍保存在 `course_batch.json`。本地凭据文件存在不代表会话仍有效。界面启动和切换页面不会自动访问教务系统。提交响应写入 `volunteer_response.jsonl`。
+
+可生成界面截图：
+
+```bash
+python gui.py --page run --screenshot gui_preview_run.png
+```
+
 ## 常见问题
 
 ### 1) 浏览器打开了但提取不到 token
@@ -172,7 +196,10 @@ python export_schedule_excel.py
 
 ## 注意事项
 
-- 获取 cookies 和 token 完成后不要在其他地方尝试登录教务系统，cookies 会失效。
+- GUI 和 CLI 共用 `cookies.json`、`token.json`、`student_info.json`、`course_batch.json`、`query_config.json`、查询结果及提交日志。可以交替使用；不要同时运行 GUI 的「开始提交」和 CLI 的 `jwxk.py`，否则会对同一批课程重复发出请求，日志也可能交错。
+- 在 GUI 中修改目标后，已启动的 `jwxk.py` 不会自动重新读取 `course_batch.json`，需停止并重新运行；CLI 更新了本地文件后，点击 GUI 的「刷新本地数据」。查询和课表导出也会写入共用目录，避免两边同时生成同名文件。
+- 通过任一方式重新登录后，另一边正在使用的旧会话可能失效。切换前先停止提交任务，再验证会话或重新登录。
+- 同一账号在其他设备登录教务系统，也可能使这里保存的 cookies 失效。
 - `cookies.json`、`token.json`、`student_info.json` 属于敏感凭据和个人信息，不要外传。
 - 目前尚不清楚请求间隔过短会不会被限制，调节间隔需谨慎，后果自付。
 - 本脚本仅供学习与个人使用，请遵守学校选课系统相关规定，严禁用于任何形式的商业用途。
