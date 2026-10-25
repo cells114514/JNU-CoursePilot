@@ -310,7 +310,11 @@ class MainWindow(QMainWindow):
             side.addWidget(nav)
         side.addStretch()
         side.addWidget(label("点击开始后才会发送选课请求", "SidebarNote", True))
-        side.addWidget(label("VERSION 0.0.0", "SidebarNote"))
+        try:
+            version = (ROOT / "VERSION").read_text(encoding="utf-8").strip() or "unknown"
+        except OSError:
+            version = "unknown"
+        side.addWidget(label(f"VERSION {version}", "SidebarNote"))
         outer.addWidget(sidebar)
 
         area = QWidget()
