@@ -152,6 +152,43 @@ python export_schedule_excel.py
 如果需要覆盖自动识别的周数，可以使用 `--week-count 18`。
 
 
+## PDF 课表导出与跨平台字体
+
+PDF 导出支持 Windows、macOS 和 Linux，会自动搜索系统及用户字体目录，
+选择可嵌入 PDF 的中文字体。GUI 和命令行共用此逻辑，无需另外配置。
+字体会嵌入 PDF，查看课表的设备无需安装同一字体。
+
+- Windows：自动查找黑体、宋体、微软雅黑等字体，支持非 C 盘系统目录。
+- macOS：自动查找宋体、黑体、Arial Unicode 等字体。
+- Linux：自动查找文泉驿、Noto CJK、Droid Sans Fallback 等字体，包含
+  `/usr/share/fonts`、`/usr/local/share/fonts`、`~/.local/share/fonts`（遵循
+  `XDG_DATA_HOME`）和 `~/.fonts`。无需图形桌面。
+
+Linux 精简系统通常需要先安装中文字体。例如 Debian/Ubuntu：
+
+```bash
+sudo apt install fonts-wqy-zenhei
+```
+
+也可以通过环境变量指定字体（路径可以含空格）：
+
+```bash
+# macOS / Linux
+export JNU_PDF_FONT="/path/to/chinese-font.ttf"
+python export_schedule_pdf.py
+```
+
+```powershell
+# Windows PowerShell
+$env:JNU_PDF_FONT = "C:\path\to\chinese-font.ttf"
+python export_schedule_pdf.py
+```
+
+指定字体后仅使用该字体；路径错误、字体损坏或缺少中文时会给出提示。
+ReportLab 不支持嵌入 CFF 格式的 OpenType 字体，部分 Noto CJK、苹方字体属于
+此类，自动搜索时会跳过它们。若没有可用字体，请安装文泉驿或指定支持中文的
+TrueType 字体；不会退回到缺少中文的默认字体。
+
 ## 返回码与常见提示
 
 - `code = "2"` 且 `msg` 类似"该课程已经存在选课结果中"：表示该课已在你的结果里。

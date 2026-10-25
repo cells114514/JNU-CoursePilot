@@ -18,6 +18,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import hashlib
+import os
+import platform
 import re
 import sys
 from dataclasses import dataclass
@@ -27,7 +30,7 @@ from typing import Any, Iterable
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A3, A4, landscape
 from reportlab.pdfbase import pdfmetrics
-from reportlab.pdfbase.ttfonts import TTFont
+from reportlab.pdfbase.ttfonts import TTFont, TTFError
 from reportlab.pdfgen import canvas
 
 
@@ -77,30 +80,71 @@ class CourseSlot:
         return f"{self.week_name} {self.begin_section}-{self.end_section}节".strip()
 
 
-def find_font() -> tuple[str, Path]:
-    """寻找 Windows 常见中文字体，避免 PDF 中的中文变成方框。"""
-
-    candidates = [
-        ("SimHei", Path(r"C:\Windows\Fonts\simhei.ttf")),
-        ("Deng", Path(r"C:\Windows\Fonts\Deng.ttf")),
-        ("MicrosoftYaHei", Path(r"C:\Windows\Fonts\msyh.ttf")),
-        ("Simsun", Path(r"C:\Windows\Fonts\simsun.ttf")),
+def font_directories() -> list[Path]:
+    """系统与用户字体目录；不依赖桌面环境或 fontconfig。"""
+    home = Path.home()
+    system = platform.system()
+    if system == "Windows":
+        return [
+            Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts",
+            Path(os.environ.get("LOCALAPPDATA", str(home / "AppData/Local")))
+            / "Microsoft/Windows/Fonts",
+        ]
+    if system == "Darwin":
+        return [Path("/System/Library/Fonts"), Path("/Library/Fonts"), home / "Library/Fonts"]
+    return [
+        Path("/usr/share/fonts"), Path("/usr/local/share/fonts"),
+        Path(os.environ.get("XDG_DATA_HOME", str(home / ".local/share"))) / "fonts",
+        home / ".fonts",
     ]
-    for font_name, font_path in candidates:
-        if font_path.exists():
-            return font_name, font_path
 
-    raise RuntimeError(
-        "未找到可用的中文字体。请确认 C:\\Windows\\Fonts 中存在 simhei.ttf、"
-        "Deng.ttf、msyh.ttf 或 simsun.ttf。"
+
+def font_candidates() -> Iterable[Path]:
+    """只搜索已知中文字体，避免选中缺少汉字的拉丁字体。"""
+    configured = os.environ.get("JNU_PDF_FONT")
+    if configured:
+        yield Path(configured).expanduser()
+        return
+    families = (
+        "simhei", "simsun", "msyh", "deng", "songti", "stheiti",
+        "pingfang", "arial unicode", "noto sans cjk", "noto serif cjk",
+        "notosanscjk", "notoserifcjk", "notosanssc", "notoserifsc",
+        "wqy-zenhei", "wqy-microhei", "droidsansfallback", "uming", "ukai",
     )
+    for directory in font_directories():
+        if not directory.is_dir():
+            continue
+        for path in sorted(directory.rglob("*")):
+            if (path.suffix.lower() in {".ttf", ".ttc", ".otf"}
+                    and path.stem.lower().startswith(families)):
+                yield path
 
 
 def register_chinese_font() -> str:
-    font_name, font_path = find_font()
-    if font_name not in pdfmetrics.getRegisteredFontNames():
-        pdfmetrics.registerFont(TTFont(font_name, str(font_path)))
-    return font_name
+    """嵌入可用中文字体；跳过 ReportLab 不支持的 CFF 字体等候选。"""
+    for font_path in font_candidates():
+        font_name = "JNUSchedule_" + hashlib.sha256(str(font_path).encode()).hexdigest()[:16]
+        if font_name in pdfmetrics.getRegisteredFontNames():
+            return font_name
+        try:
+            font = TTFont(font_name, str(font_path))
+            if not all(ord(char) in font.face.charToGlyph for char in "课程表周一学"):
+                continue
+            pdfmetrics.registerFont(font)
+            return font_name
+        except (TTFError, OSError, ValueError):
+            # .ttc 默认读取首个字体；部分 macOS / Noto CJK 字体使用 CFF，
+            # ReportLab 无法嵌入，继续尝试其他字体。
+            continue
+    configured = os.environ.get("JNU_PDF_FONT")
+    detail = f"指定字体不可用或无法嵌入：{configured}。" if configured else ""
+    raise RuntimeError(
+        detail + "未找到可嵌入 PDF 的中文字体。"
+        "Windows 可安装黑体/微软雅黑；macOS 可使用宋体或 Arial Unicode；"
+        "Linux 可安装文泉驿字体（Debian/Ubuntu：sudo apt install fonts-wqy-zenhei）。"
+        "也可设置 JNU_PDF_FONT 为支持中文的 TrueType .ttf/.ttc 字体路径。"
+        "CFF 格式的 OpenType 字体不受支持。"
+    )
 
 
 def as_text(value: Any) -> str:
