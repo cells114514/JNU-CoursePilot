@@ -1,147 +1,118 @@
-# 暨南大学教务系统（jwxk）选课脚本。
+# 暨南大学教务系统选课助手 JNU_
 
-项目包含两个核心脚本：
+命令行和 Windows 桌面界面（Beta）共用登录、查课、选课检查、提交与核实、课表导出逻辑。两端可以交替使用同一份登录资料和目标清单。
 
-- `get_cookies.py`：打开浏览器登录，提取并校验 `cookies` 与 `token`，同时获取学生信息和选课轮次列表，保存到本地文件。
-- `jwxk.py`：读取本地凭据和课程配置，按每个课程匹配的批次码轮询提交志愿选课请求。
-
-## 目录说明
-
-- `get_cookies.py`：获取并校验登录态 + 学生信息。
-- `jwxk.py`：发送志愿选课请求。
-- `query_course.py`：查询可选课程（按筛选条件搜索）。
-- `query_selected.py`：查询已选课程（当前学期所有已中选的课）。
-- `export_schedule_pdf.py`：将课表 JSON 导出为单页 PDF 课表。
-- `export_schedule_excel.py`：按指定教学周导出可视化 Excel 课表。
-
-（脚本生成的文件）
-- `cookies.json`：登录后保存的 cookies。
-- `token.json`：登录后保存的 token。
-- `student_info.json`：学生基本信息 + 所有选课轮次（含批次码、名称、时间窗口）。
-- `volunteer_response.jsonl`：选课接口响应日志（JSONL 格式，每行一条记录）。
-
-（用户编辑的配置文件）
-- `course_batch.json`：教学班ID → 批次码 的映射，需用户自行填写。
+**只想查课或检查资格时，使用 `query_course.py` 或 `jwxk.py --check`。无参数运行 `jwxk.py` 会启动真实选课任务。**
 
 ## 运行环境
 
-- Windows（当前项目在 Windows 下开发）
-- Python 3.9+
-- 已安装 Chrome 浏览器
-
-Python 依赖：
+- 使用 Python 3.9 或以上版本。桌面版需安装与所选 Python 版本兼容的 PySide6。
+- 登录需要 Chrome。Selenium 会尝试自动管理驱动，启动失败时请核对浏览器和驱动版本。
+- 在项目目录运行以下命令安装命令行依赖。只用桌面版可直接按下文「桌面界面」一节安装。
 
 ```bash
-pip install requests selenium openpyxl reportlab
+python -m pip install requests selenium openpyxl reportlab
 ```
-
-说明：
-
-- `selenium` 启动 Chrome 时需要可用的驱动环境。新版 Selenium 通常可自动处理驱动；若失败，请检查本机 Chrome 与驱动兼容性。
 
 ## 快速开始
 
-### 1. 获取登录态和学生信息
+### 1. 登录并选择轮次
 
 ```bash
 python get_cookies.py
+python query_course.py --batches
+python query_course.py --switch <批次码>
 ```
 
-执行后会：
+命令里的 `<批次码>` 和 `<教学班ID>` 均为占位符，使用时连同尖括号一起替换。登录时在 Chrome 手动完成认证，进入选课系统后回到终端按回车。程序会验证账号并列出各轮次的完整批次码、学期、教学周范围和开放时间。
 
-1. 打开选课系统登录页。
-2. 你手动完成登录。
-3. 终端回车后脚本自动提取并校验 token。
-4. 尝试从页面自动提取学号（失败则手动输入）。
-5. 请求学生信息接口，获取选课轮次列表。
-6. 生成/更新 `cookies.json`、`token.json`、`student_info.json`。
+`--batches` 可以随时刷新轮次。用 `--switch` 切换前先核对轮次名称。切换会重置关键词、筛选及页码，查询新轮次的第一页，成功后保存默认配置。仅临时指定轮次时用 `--batch <批次码>`。
 
-终端会打印所有可用选课轮次的摘要，含批次码和时间窗口。
+### 2. 查课、查看详情并检查限制
 
-### 2. 配置课程批次映射
+```bash
+python query_course.py --options
+python query_course.py "高等数学" --source QXKC --clear --filter SKXQ=星期二
+python query_course.py --detail <教学班ID>
+python jwxk.py --check <教学班ID> --batch <批次码>
+```
 
-编辑 `course_batch.json`，**初次使用需要新建此文件**。为每个目标课程填写对应的批次码：
+`--detail` 读取最近一次本地查询。详情包含教师、授课语言、学分、容量、剩余名额、课程属性、完整上课安排、考试和冲突信息。名额为容量减去已选人数的估算值。检查会在线查询系统列出的限制，不提交志愿。检查通过也不能保证最终选中。
+
+### 3. 加入目标
+
+```bash
+python query_course.py --add <教学班ID>
+```
+
+`--add` 只把最近查询到的教学班加入本地清单，保留课程入口与批次，不覆盖同一班号的已有配置。也可以手动创建或编辑 `course_batch.json`。每个教学班只需对应一个批次码，下面是虚构示例。
 
 ```json
 {
-  "1234567890": "io93nnd8amnmn34ofysagvcbje4effax",
-  "1234567890": "io93nnd8amnmn34ofysagvcbje4effax"
+  "1234567890": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "1234567891": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 }
 ```
 
-批次码来源：`student_info.json` → `electiveBatchList` 中对应轮次的 `code` 字段。不同课程可能属于不同选课轮次（专业课 / 通选课），需要分别匹配。
+手动配置默认从全校课程提交。推荐班、方案内和重修课程建议直接从查询结果加入。查询结果的入口信息会保存在 `course_sources.json`，只对教学班 ID 和批次码同时匹配的目标生效。切换默认查询轮次不会改动已有目标。
 
-### 3. 启动选课循环
+### 4. 单次选课或循环提交
+
+**以下命令会发出真实选课请求。请按需选择一种方式。**
+
+| 命令 | 行为 |
+| --- | --- |
+| `python jwxk.py --once <教学班ID>` | 仅提交指定教学班一次。开放前也会发送真实表单，显示并记录教务系统的回复。 |
+| `python jwxk.py --once <教学班ID> --batch <批次码> --source FANKC` | 明确指定单次提交的轮次及课程入口。 |
+| `python jwxk.py` | 按 `course_batch.json` 循环处理全部目标，按 Ctrl+C 停止。 |
+| `python jwxk.py --interval 3` | 将循环提交间隔设置为 3 秒，默认和最小值均为 1 秒。 |
+
+单次选课优先使用显式参数，其次是已保存目标、最近查询中同一教学班的资料，最后使用默认查询批次和全校课程入口。提交使用学生资料的当前校区，按网页提交格式发送 `isMajor=1`。需要确认选课须知、另选实验班或其他额外步骤时，请到教务网页办理。
+
+**每次启动循环，尚未到开放时间的目标也会按间隔各真实提交一次。** 开放前的请求在日志中标为 `_beforeOpen: true`。若明确被拒绝，该目标等到开放时间再继续。已结束的轮次会跳过。开放时段内仍未确认开放时，程序会再向教务系统查询。
+
+收到受理提示、提示已经存在或发送超时后，程序会回查对应批次的已选排课，并核对教学班 ID。**结果待核实时，该目标会退出本轮循环，避免重复提交。** 请用 `python query_selected.py` 或网页复核。已核实的目标也会退出当前循环，原清单保留。
+
+## 课程查询与个人信息
+
+### 课程入口与筛选
+
+`python query_course.py` 使用 `query_config.json` 的条件查询。关键词可填课程名称、教师、课程编号或教学班号。入口按轮次开放情况提供。
+
+| `--source` | 网页入口 | 支持的筛选项 |
+| --- | --- | --- |
+| `QXKC` | 全校课程 | 排课单位 `KKDWDM`、校公选课类别 `XGXKLBDM`、学分 `KCXF`、校区 `campus`、慕课 `SFMOOC`、星期 `SKXQ`、起止节次 `KSJC` 和 `JSJC` |
+| `TJKC` | 推荐班课程 | 课程类别 `KCLB`、课程性质 `KCXZ`、是否冲突 `checkConflict`、是否已满 `checkCapacity`、校区 `campus` |
+| `FANKC` | 方案内课程 | 同推荐班课程 |
+| `CXKC` | 本学期待重修课程 | 同推荐班课程，另支持重修类型 `CXCKLX` |
 
 ```bash
-python jwxk.py
+python query_course.py "计算机" --source QXKC --clear --filter SFMOOC=否 --filter KSJC=3 --filter JSJC=4
+python query_course.py --source TJKC --clear --filter checkConflict=否 --save
+python query_course.py --page 1 --size 10
+python query_course.py --source FANKC --options
+python query_course.py --profile --batch <批次码>
 ```
 
-脚本会：
+- `--options` 从教务系统刷新筛选字典。也可用 `SXDM.json` 补充本地映射。筛选项接受名称或代码，`--filter` 可重复指定。星期一至星期日对应 1 到 7，是否慕课的“否”对应 0，留空表示不限。
+- `--clear` 在本次查询中清空原有筛选和关键词，`--save` 将成功查询的条件保存为默认值。命令行页码从 0 开始，桌面版从第 1 页开始。查询结果写入 `query_results/`，含 JSON 和文本日志。
+- `--profile` 展示学生信息、对应轮次的学年学期和教学周、主辅修的学分上限、已选和剩余学分，以及在线人数。系统未提供的数据用“—”或提示说明。
 
-- 从 `student_info.json` 加载学号。
-- 从 `course_batch.json` 加载课程→批次映射。
-- 按课程列表轮询提交（每秒一次），每个课程使用各自匹配的批次码。
-- 将每次请求的响应以 JSONL 格式追加写入 `volunteer_response.jsonl`。
-
-### 4.提前验证脚本是否生效
-在选课时间前按照步骤开始选课后，如果`msg`显示"当前时间不在选课开放时间范围内"，则表示脚本已正常运作。如果显示其他，请检查你的设置。
-
-
-## 其他脚本说明
-
-### 查询可选课程（`query_course.py`）
-
-按筛选条件搜索当前可选课程，用于选课前浏览课程信息、查看容量和冲突情况。
-
-```bash
-python query_course.py                     # 使用 query_config.json 中的配置
-python query_course.py "大学生职业生涯规划"   # 命令行指定搜索关键词
-python query_course.py --page 1            # 查询第 2 页（页码从 0 开始）
-```
-
-**前置条件**：先运行 `get_cookies.py` 登录，确保 `cookies.json`、`token.json`、`student_info.json` 存在。
-
-**配置文件 `query_config.json`**（仓库中已有示例）：
-
-```json
-{
-  "electiveBatchCode": "d7d8c03b35884aa88ae2b9887f4f8a51",
-  "isMajor": "1",
-  "campus": "",
-  "teachingClassType": "QXKC",
-  "filters": {
-    "KCXF": "0.5",
-    "SKXQ": "1"
-  },
-  "pageSize": "10",
-  "pageNumber": "0"
-}
-```
-
-- `electiveBatchCode`：选课批次码，来自 `student_info.json` → `electiveBatchList`。
-- `isMajor`：`"1"` 为专业课，`"0"` 为通选课。
-- `filters`：筛选条件，如 `KCXF`（课程学分）、`SKXQ`（上课校区）、`KKDWDM`（开课单位）等，值为中文名时会自动通过 `SXDM.json` 转码（这个转码字典映射还没有完善，慎用）。
-- `searchName`：搜索关键词（命令行为准，配置文件中的会被覆盖）。
-
-**建议优先使用配置文件查询**
-结果保存到 `query_results/` 文件夹，包含完整 JSON 和可读文本日志。
-
-### 查询已选课程（`query_selected.py`）
-
-查询当前学期所有已中选的课程（按选课批次分别查询），用于确认选课结果。
+### 已选和落选课程
 
 ```bash
 python query_selected.py
+python query_selected.py --lost --batch <批次码>
+python query_selected.py --lost --view unread
 ```
 
-**前置条件**：先运行 `get_cookies.py` 登录，确保 `cookies.json`、`token.json`、`student_info.json` 存在。
+默认查询所有轮次的已选排课，按教学班 ID 去重统计，保留同一班的多次上课安排。部分轮次查询失败时会列明，全部失败时保留原有课表。落选记录按轮次查看，`--view` 可选 `all`、`unread` 或 `read`，默认合并未读和已读，按记录去重。仅查询，不会将提醒标记为已读。
 
-脚本会自动遍历 `student_info.json` 中的所有选课批次，对每个批次查询已中选课程并汇总。结果保存到 `selected_results/` 文件夹，包含完整 JSON 和按批次汇总的可读文本日志。
+已选排课写入 `selected_results/selected_courses_*.json`，落选记录单独保存在 `selected_results/unsuccessful_*.json`，不会混入课表。导出前请先刷新已选，确认所需轮次查询成功。
 
 ### 导出完整学期的 Excel 课表（`export_schedule_excel.py`）
 
-根据课表 JSON 中的周次位串，在同一个 Excel 文件中生成每个教学周的独立工作表，可处理单双周和非每周课程：
+根据课表 JSON 中的周次位串，在同一个 Excel 文件中生成每个教学周的独立工作表，可处理单双周和非每周课程。
 
 ```bash
 python export_schedule_excel.py
@@ -158,19 +129,19 @@ PDF 导出支持 Windows、macOS 和 Linux，会自动搜索系统及用户字�
 选择可嵌入 PDF 的中文字体。GUI 和命令行共用此逻辑，无需另外配置。
 字体会嵌入 PDF，查看课表的设备无需安装同一字体。
 
-- Windows：自动查找黑体、宋体、微软雅黑等字体，支持非 C 盘系统目录。
-- macOS：自动查找宋体、黑体、Arial Unicode 等字体。
-- Linux：自动查找文泉驿、Noto CJK、Droid Sans Fallback 等字体，包含
+- Windows 会自动查找黑体、宋体、微软雅黑等字体，支持非 C 盘系统目录。
+- macOS 会自动查找宋体、黑体、Arial Unicode 等字体。
+- Linux 会自动查找文泉驿、Noto CJK、Droid Sans Fallback 等字体，包含
   `/usr/share/fonts`、`/usr/local/share/fonts`、`~/.local/share/fonts`（遵循
   `XDG_DATA_HOME`）和 `~/.fonts`。无需图形桌面。
 
-Linux 精简系统通常需要先安装中文字体。例如 Debian/Ubuntu：
+Linux 精简系统通常需要先安装中文字体。Debian 和 Ubuntu 可使用以下命令安装文泉驿。
 
 ```bash
 sudo apt install fonts-wqy-zenhei
 ```
 
-也可以通过环境变量指定字体（路径可以含空格）：
+也可以通过环境变量指定字体，路径可以含空格。
 
 ```bash
 # macOS / Linux
@@ -184,61 +155,65 @@ $env:JNU_PDF_FONT = "C:\path\to\chinese-font.ttf"
 python export_schedule_pdf.py
 ```
 
-指定字体后仅使用该字体；路径错误、字体损坏或缺少中文时会给出提示。
+指定字体后仅使用该字体。路径错误、字体损坏或缺少中文时会给出提示。
 ReportLab 不支持嵌入 CFF 格式的 OpenType 字体，部分 Noto CJK、苹方字体属于
 此类，自动搜索时会跳过它们。若没有可用字体，请安装文泉驿或指定支持中文的
-TrueType 字体；不会退回到缺少中文的默认字体。
+TrueType 字体。不会退回到缺少中文的默认字体。
 
 ## 返回码与常见提示
 
-- `code = "2"` 且 `msg` 类似"该课程已经存在选课结果中"：表示该课已在你的结果里。
-- `msg = "未查询到登录信息"`：登录态失效，先重新运行 `get_cookies.py`。
-- `code = "302"` 且提示"身份不一致"：通常与登录态异常有关，优先重新获取 cookies/token。
+- 接口返回 `code="1"` 表示请求受理，程序会继续检查处理状态和已选结果。返回“该课程已经存在选课结果中”时也会核实。
+- 提示“未查询到登录信息”“身份不一致”或登录跳转时，请重新登录。
+- 命令行选课核实成功时退出码为 0，运行出错为 1，未全部核实或参数有误为 2。已选查询部分轮次失败时也返回 2。
 
 ## 桌面界面（GUI · Beta）
 
-Windows 桌面 GUI 目前为 Beta 版本，整合了登录、课程查询、目标配置、选课提交、已选查询和课表导出：
-
 ```bash
-pip install -r requirements-gui.txt
+python -m pip install -r requirements-gui.txt
 python gui.py
 ```
 
-界面包含「准备」「找课」「目标与运行」「已选与课表」四页：
+| 页面 | 可用操作 |
+| --- | --- |
+| 01 准备 | 打开 Chrome 手动登录后点击「完成登录并验证」，或验证已保存会话。每个轮次可复制完整批次码、查看个人信息与学分，点击「切换并查课」切换轮次。 |
+| 02 找课 | 可设置每页 1–200 条，滚动到底部自动续页，也可点「加载更多」。本地筛选覆盖已加载的所有行。双击查看详情，可检查限制、加入目标或单次选课。 |
+| 03 目标与运行 | 用班号和轮次添加目标，课程名从历史查询匹配。可编辑、移除、单次选课或循环提交。「清空目标」只移除本地目标，「清空记录」会永久清空两端共用的运行日志。 |
+| 04 已选与课表 | 在线刷新已选，跨轮次相同排课只显示一次，保留不同时间的上课安排。周课表按实际节次合并显示课程、教师和地点。可查询落选记录并导出 PDF 或 Excel。 |
 
-1. 在「准备」页打开 Chrome，手动登录选课系统后，返回界面点击「完成登录并验证」。如果自动识别学号或 token 失败，可填写备用值再试。已有凭据也可以点击「验证已保存的会话」。
-2. 在「找课」页选择批次、课程类别和关键词，点击「查询在线课程」。结果保存到 `query_results/`，并可加入目标列表。
-3. 在「目标与运行」页填写教学班 ID 和对应的选课批次。点击「开始提交」后才会发送真实选课请求；可以暂停或停止。轮次未开放时等待，轮次结束后停止；接口接受后会查询已选结果核实。请求中的 `isMajor=1`、`campus=1`、`teachingClassType=QXKC` 沿用 `jwxk.py` 的固定值。
-4. 在「已选与课表」页点击「在线刷新已选」，再按周查看课表或生成 PDF、Excel。
+启动和切换页面只读取本地数据。GUI 查询成功后会保存默认条件。**确认「单次选课」或点击「开始提交」会发出真实选课请求。** 暂停或停止不会撤销已发出的请求。
 
-目标的教学班 ID → 批次码仍保存在 `course_batch.json`。本地凭据文件存在不代表会话仍有效。界面启动和切换页面不会自动访问教务系统。提交响应写入 `volunteer_response.jsonl`。
-
-可生成界面截图：
-
-```bash
-python gui.py --page run --screenshot gui_preview_run.png
-```
+本地预览可使用 `python gui.py --page run --screenshot gui_preview_run.png`，页面名可选 `ready`、`search`、`run` 和 `schedule`。截图可能包含个人信息，请勿直接外传。
 
 ## 常见问题
 
-### 1) 浏览器打开了但提取不到 token
+### 浏览器打开了但无法识别学号或 token
 
-- 确认已进入选课系统页面（不是统一认证中间页）。
+请先完成学校统一认证，进入选课系统后再确认。自动识别失败时可以在本地终端按提示输入，或在 GUI 登录页填写备用学号和 token。
 
-### 2) 一直提示未登录
+### 已保存登录文件，仍提示会话过期
 
-- 先删除旧的 `cookies.json`、`token.json`、`student_info.json`。
-- 重新运行 `python get_cookies.py` 完整登录。
-- 再运行 `python jwxk.py`。
+停止正在提交的任务，重新运行 `python get_cookies.py` 或在「准备」页重新登录。用 `python query_course.py --batches` 检查新会话和轮次。换学期后请重新核对目标课程与批次的对应关系。
+
+### 如何确认配置正确
+
+用 `--check` 只检查限制。要验证提交链路，可在开放前对确实想选的教学班使用「单次选课」或 `python jwxk.py --once <教学班ID> --batch <批次码>`。收到“当前时间不在选课开放时间范围内”说明提交接口已返回时间限制，无法保证开放后一定选中。若系统提前受理，可能实际选中。
 
 ## 注意事项
 
-- GUI 和 CLI 共用 `cookies.json`、`token.json`、`student_info.json`、`course_batch.json`、`query_config.json`、查询结果及提交日志。可以交替使用；不要同时运行 GUI 的「开始提交」和 CLI 的 `jwxk.py`，否则会对同一批课程重复发出请求，日志也可能交错。
-- 在 GUI 中修改目标后，已启动的 `jwxk.py` 不会自动重新读取 `course_batch.json`，需停止并重新运行；CLI 更新了本地文件后，点击 GUI 的「刷新本地数据」。查询和课表导出也会写入共用目录，避免两边同时生成同名文件。
-- 通过任一方式重新登录后，另一边正在使用的旧会话可能失效。切换前先停止提交任务，再验证会话或重新登录。
-- 同一账号在其他设备登录教务系统，也可能使这里保存的 cookies 失效。
-- `cookies.json`、`token.json`、`student_info.json` 属于敏感凭据和个人信息，不要外传。
-- 目前尚不清楚请求间隔过短会不会被限制，调节间隔需谨慎，后果自付。
-- 本脚本仅供学习与个人使用，请遵守学校选课系统相关规定，严禁用于任何形式的商业用途。
-- 脚本有随时过期无法使用的风险，不一定保证可以使用。每次使用前请自行检查脚本是否正常运作。
-- **如果你发现了bug**，你可以提issue告诉作者，作者可能会不定期查看（即使作者可能不会怎么修）。
+- CLI 和 GUI 共用项目根目录的 `volunteer_response.jsonl` 运行日志。含 `_localState` 的行记录等待开放、未开放、轮次结束或等待期间停止，表示该次没有提交。等待状态不变时不会反复写入。实际提交每次记一行，需要回查时核实后写入，`_verification` 区分已核实选中和待核实。
+- 两端都使用进程锁 `.registration.lock`，同一目录同时只允许一个提交任务，等待或暂停期间仍持有锁。进程退出后锁会释放，文件可以保留。不同项目副本之间无法互斥。
+- 改动配置前先停止任务。已启动任务不会自动重新读取目标，程序会阻止在提交任务期间保存目标。CLI 更新文件后，点击 GUI 的「刷新本地数据」。GUI 在提交前会核对账号，使用已保存目标时还会检查配置是否变更。两端不要同时修改配置或导出同名文件。
+- 重新登录或在其他设备登录同一账号，可能使旧会话失效。`cookies.json`、`token.json`、`student_info.json`、结果和日志包含敏感信息，不要分享或提交到 Git。仓库跟踪 `query_config.json`，提交前也请检查是否含有个人查询条件。
+- 请遵守学校选课规则。本项目仅供个人学习使用，禁止商业用途。教务系统接口可能随学期调整，遇到异常请在网页核对结果。反馈问题时请先移除凭据和个人信息。
+
+## 代码结构
+
+| 模块 | 职责 |
+| --- | --- |
+| `courses.py` | 轮次、入口、筛选参数、详情和学分计算 |
+| `login.py`、`jnu_service.py` | 手动登录、会话校验、教务请求和结果保存 |
+| `registration.py` | 目标读写、互斥、提交调度和结果核实 |
+| `local_data.py`、`schedule.py` | 本地查询结果、目标匹配、课表文件选择及教学周判断 |
+| `get_cookies.py`、`query_course.py`、`query_selected.py`、`jwxk.py`、`cli.py` | 命令行参数和输出 |
+| `gui.py`、`gui_workers.py` | 桌面交互、后台任务与进度展示 |
+| `export_schedule_pdf.py`、`export_schedule_excel.py` | 共用的课表导出函数和对应命令行入口 |

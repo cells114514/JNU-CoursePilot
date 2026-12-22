@@ -33,9 +33,8 @@ from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.page import PageMargins
 from openpyxl.worksheet.properties import PageSetupProperties
 
+from schedule import DEFAULT_RESULTS_DIR, latest_input_file, week_active
 
-BASE_DIR = Path(__file__).resolve().parent
-DEFAULT_RESULTS_DIR = BASE_DIR / "selected_results"
 DAY_NAMES = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
 DAY_NAME_TO_NUMBER = {
     "一": 1,
@@ -213,47 +212,8 @@ def make_course_slot(record: dict[str, Any]) -> CourseSlot | None:
     )
 
 
-def latest_input_file() -> Path:
-    candidates = sorted(DEFAULT_RESULTS_DIR.glob("selected_courses_*.json"))
-    if not candidates:
-        raise FileNotFoundError(
-            "未找到 selected_results/selected_courses_*.json，请先运行 query_selected.py，"
-            "或在命令行中显式传入 JSON 路径。"
-        )
-    return candidates[-1]
-
-
-def week_name_matches(week_name: str, week: int) -> bool:
-    """当导出数据缺少 week 位串时，尽量从 weekName 判断周次。"""
-
-    text = week_name.replace(" ", "")
-    if not text:
-        return True
-
-    # API 正常会提供 week 位串；这里只作为兼容旧导出文件的兜底规则。
-    if "单双周" in text:
-        return True
-    if "单周" in text and week % 2 == 0:
-        return False
-    if "双周" in text and week % 2 == 1:
-        return False
-
-    found_range = False
-    for match in re.finditer(r"(\d+)\s*[-~至]\s*(\d+)", text):
-        found_range = True
-        if int(match.group(1)) <= week <= int(match.group(2)):
-            return True
-    if found_range:
-        return False
-
-    numbers = [int(number) for number in re.findall(r"\d+", text)]
-    return not numbers or week in numbers
-
-
 def is_active_in_week(slot: CourseSlot, week: int) -> bool:
-    if slot.week_mask:
-        return week <= len(slot.week_mask) and slot.week_mask[week - 1] == "1"
-    return week_name_matches(slot.week_name, week)
+    return week_active(slot.week_mask, slot.week_name, week)
 
 
 def load_courses(input_path: Path) -> tuple[list[CourseSlot], str, str]:
@@ -559,23 +519,29 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def export_excel(input_json: Path | None = None, output: Path | None = None, week_count: int | None = None):
+    input_path = (input_json or latest_input_file()).resolve()
+    if not input_path.exists():
+        raise FileNotFoundError(f"找不到输入 JSON：{input_path}")
+
+    output_path = output or (DEFAULT_RESULTS_DIR / "course_schedule_all_weeks.xlsx")
+    output_path = output_path.resolve()
+    courses, school_term, _student_code = load_courses(input_path)
+    if not courses:
+        raise ValueError("当前已选结果没有可绘制的课程。")
+    week_count = detect_week_count(courses) if week_count is None else week_count
+    if not 1 <= week_count <= 52:
+        raise ValueError("学期总周数必须在 1 到 52 之间。")
+    export_workbook(output_path, courses, week_count, school_term)
+    return output_path, len(courses), week_count
+
+
 def main() -> int:
     args = parse_args()
     try:
-        input_path = (args.input_json or latest_input_file()).resolve()
-        if not input_path.exists():
-            raise FileNotFoundError(f"找不到输入 JSON：{input_path}")
-
-        output_path = args.output or (DEFAULT_RESULTS_DIR / "course_schedule_all_weeks.xlsx")
-        output_path = output_path.resolve()
-        courses, school_term, _student_code = load_courses(input_path)
-        week_count = args.week_count or detect_week_count(courses)
-        if not 1 <= week_count <= 52:
-            raise ValueError("学期总周数必须在 1 到 52 之间。")
-        export_workbook(output_path, courses, week_count, school_term)
-
+        output_path, count, week_count = export_excel(args.input_json, args.output, args.week_count)
         print(f"已导出 {week_count} 周课表：{output_path}")
-        print(f"原始课程数：{len(courses)}")
+        print(f"原始课程数：{count}")
         return 0
     except (FileNotFoundError, json.JSONDecodeError, OSError, ValueError) as error:
         print(f"导出失败：{error}", file=sys.stderr)

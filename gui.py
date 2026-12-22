@@ -8,7 +8,15 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QEasingCurve, QEvent, QObject, QPropertyAnimation, QTimer, Qt, QUrl
+from PySide6.QtCore import (
+    QEasingCurve,
+    QEvent,
+    QObject,
+    QPropertyAnimation,
+    Qt,
+    QTimer,
+    QUrl,
+)
 from PySide6.QtGui import QColor, QDesktopServices, QFontDatabase
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -17,6 +25,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QDialogButtonBox,
+    QFormLayout,
     QFrame,
     QHBoxLayout,
     QHeaderView,
@@ -24,9 +33,10 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMainWindow,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
-    QScrollBar,
     QScrollArea,
+    QScrollBar,
     QSpinBox,
     QStackedWidget,
     QTableWidget,
@@ -36,10 +46,40 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from gui_data import DEFAULT_TARGET_DETAILS, ROOT, Snapshot, save_targets, week_active
-from gui_services import export_schedule, query_all_selected, query_courses, read_json, validate_saved_session
+from courses import (
+    FILTERS,
+    LOST_VIEWS,
+    ROOT,
+    SOURCES,
+    ServiceError,
+    available_sources,
+    batch_summary,
+    capacity,
+    course_status,
+    course_text,
+    search_config,
+    search_filters,
+    section_count,
+    selected_count,
+    source_filters,
+    time_text,
+)
 from gui_workers import JobWorker, LoginWorker, RegistrationWorker
-
+from jnu_service import (
+    check_course,
+    export_schedule,
+    load_options,
+    query_all_selected,
+    query_courses,
+    query_profile,
+    query_unsuccessful,
+    refresh_options,
+    switch_batch,
+    validate_saved_session,
+)
+from local_data import Snapshot
+from registration import Target, clear_history, save_targets
+from schedule import week_active
 
 STYLE = """
 QWidget { background: #F4F7FB; color: #1C2B45; font-family: "Microsoft YaHei UI"; font-size: 13px; }
@@ -69,6 +109,10 @@ QPushButton[kind="primary"] { background: #2869CF; color: white; border-color: #
 QPushButton[kind="primary"]:hover { background: #1E5CB9; }
 QPushButton[kind="primary"]:disabled { color: #9BA9BA; background: #F3F5F8; border-color: #E1E7EE; }
 QPushButton[kind="subtle"] { background: transparent; border-color: transparent; color: #2C69B9; }
+QPushButton[kind="subtle"]:disabled { color: #9BA9BA; }
+QWidget#TableActions { background: transparent; }
+QWidget#TableActions QPushButton { padding: 4px 7px; }
+QPlainTextEdit { background: white; border: 1px solid #D9E3EF; border-radius: 9px; padding: 12px; }
 QPushButton[nav="true"] { background: transparent; border: none; color: #AFC0D6; text-align: left; padding: 12px 18px; border-radius: 10px; font-size: 14px; }
 QPushButton[nav="true"]:hover { background: #1B3557; color: white; }
 QPushButton[nav="true"]:checked { background: #2B6BCD; color: white; }
@@ -86,6 +130,7 @@ QStatusBar { background: #F4F7FB; color: #7D8BA0; font-size: 11px; }
 
 def label(text: str, role: str | None = None, wrap: bool = False) -> QLabel:
     item = QLabel(text)
+    item.setTextFormat(Qt.TextFormat.PlainText)
     if role:
         item.setObjectName(role)
     item.setWordWrap(wrap)
@@ -109,12 +154,13 @@ def button(text: str, kind: str | None = None) -> QPushButton:
 
 def table_action(*controls: QPushButton) -> QWidget:
     holder = QWidget()
+    holder.setObjectName("TableActions")
     layout = QHBoxLayout(holder)
     layout.setContentsMargins(4, 4, 4, 4)
     layout.setSpacing(2)
     for control in controls:
         layout.addWidget(control)
-        control.setMinimumWidth(62)
+        control.setMinimumWidth(52)
         control.setMaximumHeight(34)
     return holder
 
@@ -197,7 +243,8 @@ class SmoothWheelFilter(QObject):
 
 
 def cell(text: object, color: str | None = None) -> QTableWidgetItem:
-    item = QTableWidgetItem(str(text or ""))
+    item = QTableWidgetItem(str(text if text is not None else ""))
+    item.setToolTip(item.text())
     if color:
         item.setForeground(QColor(color))
     return item
@@ -207,6 +254,58 @@ def file_time(path: Path | None) -> str:
     if not path:
         return "暂无本地记录"
     return datetime.fromtimestamp(path.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
+
+
+class FilterDialog(QDialog):
+    def __init__(self, batch, source, values, parent):
+        super().__init__(parent)
+        self.setWindowTitle(f"{SOURCES[source][0]} · 高级筛选")
+        self.setMinimumWidth(430)
+        layout = QFormLayout(self)
+        layout.setSpacing(10)
+        choices = load_options(batch)
+        self.boxes = {}
+        for field in source_filters(source):
+            combo = QComboBox()
+            combo.setEditable(True)
+            combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+            combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            combo.setMinimumContentsLength(18)
+            combo.addItem("不限", "")
+            for name, value in choices[field].items():
+                combo.addItem(name, value)
+            current = str(values.get(field, ""))
+            index = combo.findData(current)
+            if index < 0:
+                combo.setEditText(current)
+            else:
+                combo.setCurrentIndex(index)
+            self.boxes[field] = combo
+            layout.addRow(FILTERS[field], combo)
+        layout.addRow(label("可选择选项，也可输入名称或代码。", "Muted"))
+        buttons = QDialogButtonBox()
+        buttons.addButton("清空", QDialogButtonBox.ButtonRole.ResetRole).clicked.connect(self.clear)
+        buttons.addButton("取消", QDialogButtonBox.ButtonRole.RejectRole)
+        buttons.addButton("应用", QDialogButtonBox.ButtonRole.AcceptRole)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addRow(buttons)
+
+    def clear(self):
+        for combo in self.boxes.values():
+            combo.setCurrentIndex(0)
+            combo.setEditText("不限")
+
+    def values(self):
+        result = {}
+        for key, box in self.boxes.items():
+            text = box.currentText().strip()
+            index = box.findText(text)
+            value = box.itemData(index) if index >= 0 else text
+            if value:
+                result[key] = value
+        return result
+
 
 
 class TargetDialog(QDialog):
@@ -236,6 +335,8 @@ class TargetDialog(QDialog):
             else:
                 self.batch.insertItem(0, f"原批次 {snapshot.targets.get(class_id)} 不在当前资料中", None)
                 self.batch.setCurrentIndex(0)
+        else:
+            self.batch.setCurrentIndex(max(0, self.batch.findData(snapshot.defaults.get("electiveBatchCode"))))
         layout.addWidget(self.batch)
         self.batch_code = QLineEdit()
         self.batch_code.setReadOnly(True)
@@ -309,7 +410,7 @@ class MainWindow(QMainWindow):
             self.nav_buttons.append(nav)
             side.addWidget(nav)
         side.addStretch()
-        side.addWidget(label("点击开始后才会发送选课请求", "SidebarNote", True))
+        side.addWidget(label("单次选课和循环提交会发送真实请求", "SidebarNote", True))
         try:
             version = (ROOT / "VERSION").read_text(encoding="utf-8").strip() or "unknown"
         except OSError:
@@ -330,9 +431,9 @@ class MainWindow(QMainWindow):
         title_box.addWidget(self.page_sub)
         header.addLayout(title_box)
         header.addStretch()
-        header.addWidget(pill("●  本地桌面版", "blue"))
+        header.addWidget(pill("桌面版 · Beta", "blue"))
         refresh = button("刷新本地数据")
-        refresh.clicked.connect(self.refresh)
+        refresh.clicked.connect(self._refresh_local)
         header.addWidget(refresh)
         content.addLayout(header)
         self.stack = QStackedWidget()
@@ -349,18 +450,52 @@ class MainWindow(QMainWindow):
         for number, nav in enumerate(self.nav_buttons):
             nav.setChecked(number == index)
 
+    def _refresh_local(self):
+        if not self._busy():
+            self.session_verified = False
+            self.run_status_text = "就绪"
+            self.refresh()
+
     def refresh(self) -> None:
         page = self.stack.currentIndex()
+        previous = self.snapshot
+        scroll = self.query_table.verticalScrollBar().value()
+        term = self.search_input.text()
+        if not self.registration_worker:
+            self.live_target_states.clear()
         self.snapshot = Snapshot.load()
+        preserve = (self.snapshot.query_file == previous.query_file
+                    and self.snapshot.defaults == previous.defaults
+                    and self.snapshot.profile.get("code") == previous.profile.get("code"))
+        if preserve:
+            self.snapshot.query_rows = previous.query_rows
+            self.snapshot.query_config = previous.query_config
+            self.snapshot.query_total = previous.query_total
         self._rebuild_pages()
         self.set_page(max(page, 0))
+        if preserve:
+            self.search_input.setText(term)
+            bar = self.query_table.verticalScrollBar()
+            bar.blockSignals(True)
+            bar.setValue(scroll)
+            bar.blockSignals(False)
         self.statusBar().showMessage("已重新读取本地文件。", 4000)
 
     def _targets_ready(self) -> bool:
-        known = {str(batch.get("code") or "") for batch in self.snapshot.batches}
-        return bool(self.snapshot.targets) and all(code in known for code in self.snapshot.targets.values())
+        known = {b.get("code"): available_sources(b) for b in self.snapshot.batches}
+        return bool(self.snapshot.targets) and all(
+            self.snapshot.sources[cid] in known.get(code, []) for cid, code in self.snapshot.targets.items()
+        )
+
+    def _busy(self):
+        if self._closing or self._jobs or self.login_worker or self.registration_worker:
+            self.statusBar().showMessage("请先结束当前任务，再开始其他在线操作。", 5000)
+            return True
+        return False
 
     def _start_job(self, task, on_result, control: QPushButton | None = None) -> None:
+        if self._busy():
+            return
         if control:
             control.setEnabled(False)
         worker = JobWorker(task, self)
@@ -382,8 +517,14 @@ class MainWindow(QMainWindow):
         worker.start()
 
     def _show_service_error(self, message: str) -> None:
+        if self._closing:
+            return
         if "登录" in message or "会话" in message:
             self.session_verified = False
+            self.session_badge.setText("会话待验证")
+            self.session_badge.setProperty("tone", "amber")
+            self.session_badge.style().polish(self.session_badge)
+            self.login_state.setText(message)
         self.statusBar().showMessage(message, 10000)
         QMessageBox.warning(self, "操作未完成", message)
 
@@ -406,12 +547,25 @@ class MainWindow(QMainWindow):
             return
         super().closeEvent(event)
 
-    def _commit_targets(self, updated: dict[str, str], page: int) -> bool:
+    def _commit_targets(self, updated: dict[str, str], page: int, added=None) -> bool:
+        if self._busy():
+            return False
         try:
-            save_targets(updated)
+            existing = self.snapshot.saved_targets()
+            targets = {}
+            for cid, batch in updated.items():
+                targets[cid] = self.snapshot.resolve_target(cid, batch)
+            if added:
+                targets[added.class_id] = added
+            save_targets(targets, expected=existing)
+        except ServiceError as error:
+            self._show_service_error(str(error))
+            return False
         except OSError as error:
             QMessageBox.critical(self, "保存目标失败", f"无法更新 course_batch.json：{error}")
             return False
+        self.live_target_states.clear()
+        self.run_status_text = "就绪"
         self.refresh()
         self.set_page(page)
         return True
@@ -435,11 +589,13 @@ class MainWindow(QMainWindow):
         hero, hero_box = card(True)
         row = QHBoxLayout()
         hero_title = QVBoxLayout()
-        hero_title.addWidget(label("从这里开始准备选课", "PageTitle"))
-        hero_title.addWidget(label("登录资料、选课轮次、目标教学班都能在这里检查。", "Body"))
-        row.addLayout(hero_title)
-        row.addStretch()
-        row.addWidget(pill("已读取本地资料" if self.snapshot.profile else "尚无学生资料", "green" if self.snapshot.profile else "amber"))
+        profile = self.snapshot.profile
+        hero_title.addWidget(label("选课准备", "PageTitle"))
+        identity = " · ".join(str(profile[k]) for k in ("collegeName", "majorName", "campusName") if profile.get(k))
+        hero_title.addWidget(label(identity or "登录后查看个人信息和学分。", "Body", True))
+        row.addLayout(hero_title, 1)
+        row.addWidget(pill("本地资料" if profile else "尚无学生资料", "green" if profile else "amber"),
+                      0, Qt.AlignmentFlag.AlignVCenter)
         hero_box.addLayout(row)
         body.addWidget(hero)
 
@@ -448,7 +604,9 @@ class MainWindow(QMainWindow):
         login_card, login = card()
         login.addWidget(label("01  登录资料", "SectionTitle"))
         credential_text = "本地凭据文件已保存" if self.snapshot.has_credentials else "尚未找到本地凭据文件"
-        login.addWidget(pill("会话已验证" if self.session_verified else credential_text, "green" if self.session_verified else "amber"), 0, Qt.AlignmentFlag.AlignLeft)
+        self.session_badge = pill("会话已验证" if self.session_verified else credential_text,
+                                  "green" if self.session_verified else "amber")
+        login.addWidget(self.session_badge, 0, Qt.AlignmentFlag.AlignLeft)
         self.login_state = label("本地文件存在不代表会话有效。" if not self.session_verified else "当前会话已通过学生信息接口验证。", "Body", True)
         login.addWidget(self.login_state)
         login.addSpacing(8)
@@ -488,15 +646,27 @@ class MainWindow(QMainWindow):
         batch_list.setSpacing(8)
         if not self.snapshot.batches:
             batch_list.addWidget(label("暂无轮次。登录并获取学生信息后显示。", "Body", True))
+        default_batch = self.snapshot.defaults.get("electiveBatchCode")
         for entry in self.snapshot.batches:
             name = str(entry.get("name") or "未命名批次")
             batch_list.addWidget(label(name, "SectionTitle", True))
-            description = f"{entry.get('typeName') or '类型未知'}   ·   {entry.get('beginTime') or '?'} — {entry.get('endTime') or '?'}"
+            description = f"{batch_summary(entry)}\n{entry.get('beginTime') or '?'} — {entry.get('endTime') or '?'}"
             batch_list.addWidget(label(description, "Muted", True))
             code_label = label(f"批次码 {entry.get('code') or '—'}", "Code", True)
             code_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
             batch_list.addWidget(code_label)
-            batch_list.addSpacing(4)
+            actions = QHBoxLayout()
+            code = entry.get("code")
+            choose = button("当前轮次" if code == default_batch else "切换并查课")
+            choose.setEnabled(bool(code) and code != default_batch)
+            choose.clicked.connect(lambda checked=False, value=code, btn=choose: self._switch_round(value, btn))
+            actions.addWidget(choose)
+            view = button("个人信息与学分", "primary")
+            view.clicked.connect(lambda checked=False, value=code, btn=view: self._profile(value, btn))
+            actions.addWidget(view)
+            actions.addStretch()
+            batch_list.addLayout(actions)
+            batch_list.addSpacing(12)
         batch_list.addStretch()
         batch_scroll.setWidget(batch_content)
         batches.addWidget(batch_scroll, 1)
@@ -513,14 +683,47 @@ class MainWindow(QMainWindow):
         ]
         check_row = QHBoxLayout()
         for title, okay in checks:
-            check_row.addWidget(pill(f"{'✓' if okay else '○'}  {title}", "green" if okay else "gray"))
+            check_row.addWidget(pill(f"{title}  {'已就绪' if okay else '暂无'}", "green" if okay else "gray"))
         check_row.addStretch()
         footer_box.addLayout(check_row)
         body.addWidget(footer)
         return page
 
+    def _switch_round(self, code, btn):
+        def done(response):
+            batch, result = response
+            self.session_verified = True
+            self.refresh()
+            self.set_page(1)
+            self.statusBar().showMessage(f"已切换到 {batch.get('name')}。{result['summary']}", 8000)
+        self._start_job(lambda: switch_batch(code), done, btn)
+
+    def _profile(self, code, btn):
+        def done(message):
+            self.session_verified = True
+            self.refresh()
+            self._view_text("个人信息与学分", message)
+        self._start_job(lambda: query_profile(code), done, btn)
+
+    def _view_text(self, title, message):
+        if self._closing:
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle(title)
+        dialog.resize(600, 360 if len(message) < 240 else 600)
+        layout = QVBoxLayout(dialog)
+        content = QPlainTextEdit()
+        content.setReadOnly(True)
+        content.setPlainText(message)
+        layout.addWidget(content)
+        close = button("关闭")
+        close.clicked.connect(dialog.accept)
+        layout.addWidget(close, 0, Qt.AlignmentFlag.AlignRight)
+        dialog.exec()
+        dialog.deleteLater()
+
     def _start_login(self) -> None:
-        if self.login_worker and self.login_worker.isRunning():
+        if self._busy():
             return
         worker = LoginWorker(self)
         self.login_worker = worker
@@ -573,167 +776,280 @@ class MainWindow(QMainWindow):
         body = QVBoxLayout(page)
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(16)
-        defaults = read_json(ROOT / "query_config.json", {})
-        defaults = defaults if isinstance(defaults, dict) else {}
+        defaults = self.snapshot.search_defaults()
+        self.filters = search_filters(defaults)
         search_card, search_box = card(True)
-        search_box.addWidget(label("在线查询课程", "SectionTitle"))
         search_row = QHBoxLayout()
-        self.online_keyword = QLineEdit(str(defaults.get("searchName") or ""))
-        self.online_keyword.setPlaceholderText("课程名称关键词，可留空")
-        search_row.addWidget(self.online_keyword, 2)
         self.search_batch = QComboBox()
-        self.search_batch.view().setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.search_batch.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.search_batch.setMinimumContentsLength(10)
         for batch in self.snapshot.batches:
-            code = str(batch.get("code") or "")
-            if code:
-                self.search_batch.addItem(str(batch.get("name") or "未命名批次"), code)
-        preferred = self.search_batch.findData(defaults.get("electiveBatchCode"))
-        if preferred >= 0:
-            self.search_batch.setCurrentIndex(preferred)
+            if batch.get("code"):
+                self.search_batch.addItem(str(batch.get("name") or "未命名批次"), batch["code"])
+        self.search_batch.setCurrentIndex(max(0, self.search_batch.findData(defaults.get("electiveBatchCode"))))
         search_row.addWidget(self.search_batch, 2)
-        self.search_major = QComboBox()
-        self.search_major.addItem("专业课", "1")
-        self.search_major.addItem("通选课", "0")
-        self.search_major.setCurrentIndex(max(0, self.search_major.findData(str(defaults.get("isMajor") or "1"))))
-        search_row.addWidget(self.search_major)
-        self.search_page = QSpinBox()
-        self.search_page.setRange(1, 999)
-        self.search_page.setPrefix("第 ")
-        self.search_page.setSuffix(" 页")
-        self.search_page.setValue(int(defaults.get("pageNumber") or 0) + 1)
-        search_row.addWidget(self.search_page)
-        self.online_search_button = button("查询在线课程", "primary")
+        self.search_source = QComboBox()
+        search_row.addWidget(self.search_source)
+        self.online_keyword = QLineEdit(str(defaults.get("searchName") or ""))
+        self.online_keyword.setPlaceholderText("课程名、教师、课程号或班号")
+        self.online_keyword.returnPressed.connect(self._query_online)
+        search_row.addWidget(self.online_keyword, 3)
+        self.page_size = QSpinBox()
+        self.page_size.setRange(1, 200)
+        self.page_size.setPrefix("每页 ")
+        self.page_size.setSuffix(" 条")
+        size = str(defaults.get("pageSize") or 10)
+        self.page_size.setValue(int(size) if size.isdecimal() else 10)
+        search_row.addWidget(self.page_size)
+        self.online_search_button = button("查询课程", "primary")
         self.online_search_button.clicked.connect(self._query_online)
         search_row.addWidget(self.online_search_button)
         search_box.addLayout(search_row)
         code_row = QHBoxLayout()
-        code_row.addWidget(label("当前批次码", "Muted"))
-        self.search_batch_code = QLineEdit()
-        self.search_batch_code.setReadOnly(True)
-        self.search_batch_code.setPlaceholderText("选择批次后显示完整批次码")
-        self.search_batch_code.setToolTip("可选中并复制完整批次码")
-        self.search_batch_code.setText(str(self.search_batch.currentData() or ""))
-        self.search_batch.currentIndexChanged.connect(
-            lambda: self.search_batch_code.setText(str(self.search_batch.currentData() or ""))
-        )
+        code_row.addWidget(label("批次码", "Muted"))
+        self.search_batch_code = label("", "Body")
+        self.search_batch_code.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         code_row.addWidget(self.search_batch_code, 1)
+        self.filter_button = button("高级筛选")
+        self.filter_button.clicked.connect(self._filter_dialog)
+        code_row.addWidget(self.filter_button)
+        options = button("更新筛选选项")
+        options.clicked.connect(lambda: self._start_job(refresh_options, self._options_ready, options))
+        code_row.addWidget(options)
         search_box.addLayout(code_row)
-        advanced = QHBoxLayout()
-        advanced.addWidget(label("校区代码", "Muted"))
-        self.search_campus = QLineEdit(str(defaults.get("campus") or ""))
-        self.search_campus.setPlaceholderText("不限")
-        self.search_campus.setFixedWidth(80)
-        advanced.addWidget(self.search_campus)
-        advanced.addWidget(label("教学班类型", "Muted"))
-        self.search_class_type = QLineEdit(str(defaults.get("teachingClassType") or "QXKC"))
-        self.search_class_type.setFixedWidth(100)
-        advanced.addWidget(self.search_class_type)
-        advanced.addWidget(label("其他筛选条件沿用 query_config.json 中的 filters。", "Muted"))
-        advanced.addStretch()
-        search_box.addLayout(advanced)
         body.addWidget(search_card)
-
-        notice = label(
-            f"最近保存：{file_time(self.snapshot.query_file)}  ·  当前文件 {len(self.snapshot.query_rows)} 条 / 总数 {self.snapshot.query_total} 条；右侧筛选仅作用于本地结果。",
-            "Muted", True,
-        )
-        body.addWidget(notice)
 
         list_card, list_box = card()
         heading = QHBoxLayout()
         heading.addWidget(label("课程列表", "SectionTitle"))
-        heading.addStretch()
+        self.query_notice = label("", "Muted", True)
+        heading.addWidget(self.query_notice, 1)
         self.search_input = QLineEdit()
-        self.search_input.setPlaceholderText("在当前结果中筛选课程、教师或教学班")
-        self.search_input.setFixedWidth(340)
+        self.search_input.setPlaceholderText("筛选已加载的课程、教师或编号")
+        self.search_input.setFixedWidth(240)
         self.search_input.textChanged.connect(self._render_query)
         heading.addWidget(self.search_input)
         list_box.addLayout(heading)
-        self.query_table = make_table(["课程 / 教学班", "教师", "学分", "容量", "时间地点", "状态", "操作"], 72)
-        self.query_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        self.query_table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
-        for col, width in {1: 100, 2: 65, 3: 85, 5: 84, 6: 95}.items():
+        self.query_table = make_table(["课程 / 教学班", "教师", "学分", "已选 / 容量", "时间地点", "状态", "操作"], 72)
+        for col, width in {1: 86, 2: 60, 3: 100, 5: 95, 6: 128}.items():
             self.query_table.horizontalHeader().setSectionResizeMode(col, QHeaderView.ResizeMode.Fixed)
             self.query_table.setColumnWidth(col, width)
+        self.query_table.cellDoubleClicked.connect(self._course_detail)
         list_box.addWidget(self.query_table, 1)
+        footer = QHBoxLayout()
+        footer.addWidget(label("双击查看全部上课安排、考试和课程详情", "Muted", True), 1)
+        self.once_button = button("单次选课")
+        self.once_button.clicked.connect(self._select_row_once)
+        footer.addWidget(self.once_button)
+        self.more_button = button("加载更多")
+        self.more_button.clicked.connect(self._load_more)
+        footer.addWidget(self.more_button)
+        list_box.addLayout(footer)
         body.addWidget(list_card, 1)
-        self._render_query()
+        self._round_changed(defaults.get("teachingClassType", "QXKC"), reset=False)
+        self.search_batch.currentIndexChanged.connect(lambda: self._round_changed(self.search_source.currentData()))
+        self.search_source.currentIndexChanged.connect(self._source_changed)
+        self.online_keyword.textEdited.connect(lambda: self._source_changed())
+        self.page_size.valueChanged.connect(self._render_query)
+        self.query_table.verticalScrollBar().valueChanged.connect(self._scroll_query)
         return page
 
-    def _query_online(self) -> None:
-        batch_code = self.search_batch.currentData()
-        if not batch_code:
-            QMessageBox.warning(self, "缺少选课批次", "请先在准备页登录并获取选课批次。")
+    @staticmethod
+    def _page_number(config):
+        try:
+            return max(1, int(config.get("pageNumber") or 0) + 1)
+        except (TypeError, ValueError):
+            return 1
+
+    def _round_changed(self, source, reset=True):
+        if reset:
+            self.filters = {}
+            self.online_keyword.clear()
+        code = self.search_batch.currentData()
+        self.search_batch_code.setText(code or "暂无轮次")
+        self.current_batch = next((b for b in self.snapshot.batches if b.get("code") == code), {})
+        self.search_source.blockSignals(True)
+        self.search_source.clear()
+        for key in available_sources(self.current_batch):
+            self.search_source.addItem(SOURCES[key][0], key)
+        self.search_source.setCurrentIndex(max(0, self.search_source.findData(source)))
+        self.search_source.blockSignals(False)
+        self._source_changed(reset=reset)
+
+    def _source_changed(self, index=None, *, reset=True):
+        source = self.search_source.currentData()
+        self.online_search_button.setEnabled(bool(source and self.search_batch.currentData()))
+        self.filter_button.setEnabled(bool(source))
+        keys = source_filters(source)
+        active = [f"{FILTERS[key]} {self.filters[key]}" for key in keys if self.filters.get(key) not in (None, "")]
+        self.filter_button.setText(f"高级筛选（{len(active)}）" if active else "高级筛选")
+        self.filter_button.setToolTip("\n".join(active) or "未启用筛选")
+        self._render_query()
+
+    def _filter_dialog(self):
+        dialog = FilterDialog(self.current_batch, self.search_source.currentData(), self.filters, self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.filters = dialog.values()
+            self._source_changed()
+        dialog.deleteLater()
+
+    def _options_ready(self, result):
+        self.statusBar().showMessage(f"已更新 {sum(map(len, result.values()))} 个选项，可在高级筛选中选择。", 7000)
+
+    def _scroll_query(self, value):
+        bar = self.query_table.verticalScrollBar()
+        if value > 0 and value == bar.maximum() and self.more_button.isEnabled():
+            self._load_more()
+
+    def _load_more(self):
+        if self._busy() or not self.more_button.isEnabled():
             return
-        config = read_json(ROOT / "query_config.json", {})
-        config = dict(config) if isinstance(config, dict) else {}
-        config.update({
-            "electiveBatchCode": str(batch_code),
-            "isMajor": str(self.search_major.currentData()),
-            "campus": self.search_campus.text().strip(),
-            "teachingClassType": self.search_class_type.text().strip() or "QXKC",
-            "searchName": self.online_keyword.text().strip(),
-            "pageNumber": str(self.search_page.value() - 1),
-            "pageSize": str(config.get("pageSize") or "10"),
-        })
-        self.statusBar().showMessage("正在查询在线课程…")
-        def done(result: object) -> None:
-            self.session_verified = True
-            self.refresh()
-            self.set_page(1)
-            self.statusBar().showMessage(f"在线查询完成：本页 {result['count']} 条，共 {result['total']} 条。", 8000)
+        config = self._search_config()
+        config["pageNumber"] = str(self._page_number(self.snapshot.query_config))
+        table = self.query_table
+        self.statusBar().showMessage("正在加载下一页…")
+
+        def done(result):
+            if table is not self.query_table or self._search_config() != dict(config, pageNumber="0"):
+                self.statusBar().showMessage("筛选条件已变化，请重新查询。", 4000)
+                return
+            self.snapshot.query_config = config
+            self.snapshot.query_file = Path(result["path"])
+            self.snapshot.query_total = result["total"]
+            seen = {row["teachingClassID"] for row in self.snapshot.query_rows if row["teachingClassID"]}
+            for row in result["rows"]:
+                cid = row["teachingClassID"]
+                if not cid or cid not in seen:
+                    self.snapshot.query_rows.append(row)
+                    seen.add(cid)
+            self._render_query(append=True)
+            self.statusBar().showMessage(result["summary"], 5000)
+
         self._start_job(lambda: query_courses(config), done, self.online_search_button)
 
-    def _render_query(self) -> None:
+    def _query_online(self):
+        if self.snapshot.config_error:
+            self._show_service_error(self.snapshot.config_error)
+            return
+        if not self.search_batch.currentData() or not self.search_source.currentData():
+            QMessageBox.warning(self, "缺少课程入口", "请先在准备页登录并选择有效轮次。")
+            return
+        config = self._search_config()
+        self.statusBar().showMessage("正在查询课程…")
+        def done(result):
+            self.session_verified = True
+            self.refresh()
+            self.statusBar().showMessage(result["summary"], 8000)
+        self._start_job(lambda: query_courses(config, remember=True), done, self.online_search_button)
+
+    def _search_config(self):
+        defaults = self.snapshot.search_defaults()
+        return search_config(defaults, batch=self.search_batch.currentData(), source=self.search_source.currentData(),
+                             keyword=self.online_keyword.text(), page=0,
+                             size=self.page_size.value(), filters=self.filters)
+
+    def _render_query(self, *args, append=False):
         term = self.search_input.text().strip().lower()
-        rows = [row for row in self.snapshot.query_rows if term in " ".join(
-            str(row.get(key) or "") for key in ("courseName", "teacherName", "teachingClassID")
+        config = self.snapshot.query_config
+        source = self.search_source.currentData()
+        code = self.search_batch.currentData()
+        current = self._search_config()
+        same = (bool(code) and code == config.get("electiveBatchCode")
+                and source == (config.get("teachingClassType") or "QXKC")
+                and current["searchName"] == (config.get("searchName") or "")
+                and search_filters(current) == search_filters(config)
+                and str(config.get("pageSize") or 10) == current["pageSize"])
+        size = self.page_size.value()
+        pages = (self.snapshot.query_total + size - 1) // size
+        more = same and self._page_number(config) < pages
+        self.more_button.setEnabled(more)
+        self.more_button.setText("已到末页" if same and not more else "加载更多")
+        rows = [row for row in self.snapshot.query_rows if same and row.get("electiveBatchCode") == code]
+        if self.snapshot.config_error:
+            self.query_notice.setText(self.snapshot.config_error)
+        elif same and self.snapshot.query_file:
+            self.query_notice.setText(
+                f"已加载 {len(rows)} 行 · 第 {self._page_number(config)} / {max(1, pages)} 页 · 共 {self.snapshot.query_total} 条"
+            )
+        else:
+            self.query_notice.setText("请点击「查询课程」获取当前条件的结果")
+        start = len(self.query_rows) if append else 0
+        self.query_rows = [row for row in rows if term in " ".join(
+            str(row.get(key) or "") for key in ("courseName", "teacherName", "courseNumber", "teachingClassID")
         ).lower()]
         table = self.query_table
-        table.clearSpans()
-        table.setRowCount(len(rows))
-        for index, row in enumerate(rows):
-            class_id = str(row.get("teachingClassID") or "")
-            title = f"{row.get('courseName') or '未命名课程'}\n{class_id}"
+        if not start:
+            table.clearSpans()
+            table.setRowCount(0)
+        table.setRowCount(len(self.query_rows))
+        for index, row in enumerate(self.query_rows[start:], start):
+            cid = row["teachingClassID"]
+            title = f"{row.get('courseName') or '未命名课程'}\n{cid or row.get('courseNumber') or '—'}"
             times = row.get("teachingTimeList") or []
-            first = times[0] if times and isinstance(times[0], dict) else {}
-            schedule = f"周{first.get('dayOfWeek') or '?'}  第{first.get('beginSection') or '?'}-{first.get('endSection') or '?'}节"
-            place = str(first.get("teachingPlace") or row.get("campusName") or "地点待定")
-            capacity = f"{row.get('numberOfSelected') or '0'} / {row.get('classCapacity') or '?'}"
-            full = str(row.get("isFull") or "") == "1"
-            conflict = str(row.get("isConflict") or "") == "1"
-            status = "时间冲突" if conflict else "已满" if full else "可选"
-            for col, value in enumerate((title, row.get("teacherName"), row.get("credit"), capacity, f"{schedule}\n{place}", status)):
-                table.setItem(index, col, cell(value, "#BA5963" if col == 5 and (full or conflict) else None))
-            add = button("已添加" if class_id in self.snapshot.targets else "+ 加入")
-            add.setEnabled(bool(class_id) and class_id not in self.snapshot.targets)
+            schedule = time_text(times[0]) if times else str(row.get("teachingPlace") or "待安排")
+            count, left = capacity(row)
+            status = course_status(row)
+            for col, value in enumerate((title, row.get("teacherName"), row.get("credit"), count, schedule, status)):
+                table.setItem(index, col, cell(value, "#BA5963" if col == 5 and status in ("时间冲突", "已满", "不可选") else None))
+            table.item(index, 3).setToolTip(f"剩余名额 {left}")
+            table.item(index, 4).setToolTip("\n".join(map(time_text, times)) or schedule)
+            check = button("检查", "subtle")
+            check.setEnabled(bool(cid))
+            check.clicked.connect(lambda checked=False, item=row, btn=check: self._check(item, btn))
+            add = button("已加入" if cid in self.snapshot.targets else "加入")
+            add.setEnabled(bool(cid) and cid not in self.snapshot.targets and str(row.get("hasTest")) != "1")
             add.clicked.connect(lambda checked=False, item=row: self._add_from_query(item))
-            table.setCellWidget(index, 6, table_action(add))
+            table.setCellWidget(index, 6, table_action(check, add))
             table.setRowHeight(index, 72)
-        if not rows:
+        self.once_button.setEnabled(bool(self.query_rows) and not self.registration_worker)
+        if not self.query_rows:
             table.setRowCount(1)
             table.setSpan(0, 0, 1, 7)
-            table.setItem(0, 0, cell("当前本地快照没有匹配课程。"))
+            table.setItem(0, 0, cell("暂无匹配课程，请检查筛选条件或点击「查询课程」。"))
 
-    def _add_from_query(self, row: dict) -> None:
-        class_id = str(row.get("teachingClassID") or "")
-        batch_code = str(row.get("electiveBatchCode") or "")
-        known_codes = {str(item.get("code") or "") for item in self.snapshot.batches}
-        if not class_id or batch_code not in known_codes:
-            QMessageBox.warning(self, "无法加入目标", "该课程没有可核对的批次，请在目标页手动添加。")
+    def _course_detail(self, index, column):
+        if 0 <= index < len(self.query_rows):
+            self._view_text("课程详情", course_text(self.query_rows[index]))
+
+    def _check(self, row, btn):
+        cid = row["teachingClassID"]
+        self.statusBar().showMessage(f"正在检查教学班 {cid}…")
+        def done(message):
+            self.statusBar().showMessage("检查完成。", 4000)
+            self._view_text(f"选课检查 · {cid}", message)
+        self._start_job(lambda: check_course(cid, row["electiveBatchCode"], row.get("conflictDesc")), done, btn)
+
+    def _select_row_once(self):
+        index = self.query_table.currentRow()
+        if not 0 <= index < len(self.query_rows):
+            QMessageBox.information(self, "单次选课", "请先选中一个教学班。")
             return
-        updated = {**self.snapshot.targets, class_id: batch_code}
-        if self._commit_targets(updated, 1):
-            self.statusBar().showMessage("已加入目标课程，并保存到 course_batch.json。", 5000)
+        row = self.query_rows[index]
+        try:
+            target = Target.from_course(row, self.search_source.currentData())
+        except ServiceError as error:
+            QMessageBox.information(self, "无法直接选课", str(error))
+            return
+        self._submit_once(target, row.get("courseName"))
+
+    def _add_from_query(self, row):
+        cid = row["teachingClassID"]
+        target = Target.from_course(row, self.search_source.currentData())
+        if self._commit_targets({**self.snapshot.targets, cid: target.batch}, 1, target):
+            self.statusBar().showMessage("已加入目标课程。", 5000)
 
     def _metric(self, title: str, value: str, subtitle: str) -> QFrame:
         box, content = card()
+        content.setContentsMargins(18, 12, 18, 12)
+        content.setSpacing(7)
         content.addWidget(label(title, "Muted"))
         value_label = label(value, "Metric")
         content.addWidget(value_label)
-        if title == "历史响应":
+        if title == "运行记录":
             self.history_metric = value_label
-        elif title == "最近响应时间":
+        elif title == "涉及教学班":
+            self.class_metric = value_label
+        elif title == "最近记录时间":
             self.latest_metric = value_label
         content.addWidget(label(subtitle, "Muted", True))
         return box
@@ -745,48 +1061,58 @@ class MainWindow(QMainWindow):
         body.setSpacing(16)
         metrics = QHBoxLayout()
         metrics.setSpacing(14)
-        class_ids = {str(event.get("_teachingClassId") or "") for event in self.snapshot.events}
+        self.latest_events = {str(event["_teachingClassId"]): event for event in self.snapshot.events
+                              if event.get("_teachingClassId")}
         latest_time = str(self.snapshot.events[-1].get("_timestamp") or "")[-8:] if self.snapshot.events else "—"
         metrics.addWidget(self._metric("目标教学班", str(len(self.snapshot.targets)), "来自 course_batch.json"))
-        metrics.addWidget(self._metric("历史响应", str(len(self.snapshot.events)), "仅统计已写入的响应"))
-        metrics.addWidget(self._metric("涉及教学班", str(len(class_ids - {""})), "来自历史响应记录"))
-        metrics.addWidget(self._metric("最近响应时间", latest_time, "来自本地历史日志"))
+        metrics.addWidget(self._metric("运行记录", str(len(self.snapshot.events)), "含本地状态和提交响应"))
+        metrics.addWidget(self._metric("涉及教学班", str(len(self.latest_events)), "来自运行记录"))
+        metrics.addWidget(self._metric("最近记录时间", latest_time, "来自本地历史日志"))
         body.addLayout(metrics)
 
         target_card, target_box = card()
         top = QHBoxLayout()
         top.addWidget(label("目标课程", "SectionTitle"))
         top.addStretch()
-        add = button("+ 添加教学班", "primary")
-        add.setEnabled(not (self.registration_worker and self.registration_worker.isRunning()))
-        add.clicked.connect(self._add_manual)
-        top.addWidget(add)
+        self.clear_targets_button = button("清空目标")
+        self.clear_targets_button.clicked.connect(self._clear_targets)
+        top.addWidget(self.clear_targets_button)
+        self.once_target = button("单次选课")
+        self.once_target.clicked.connect(self._target_once)
+        top.addWidget(self.once_target)
+        self.add_target = button("+ 添加教学班", "primary")
+        self.add_target.clicked.connect(self._add_manual)
+        top.addWidget(self.add_target)
         target_box.addLayout(top)
         self.target_table = make_table(["课程 / 教学班", "选课轮次", "状态 / 响应码", "最近提示", "操作"], 54)
-        for col, width in {1: 285, 2: 145, 4: 170}.items():
+        for col, width in {1: 282, 2: 126, 4: 174}.items():
             self.target_table.horizontalHeader().setSectionResizeMode(col, QHeaderView.ResizeMode.Fixed)
             self.target_table.setColumnWidth(col, width)
+        self.target_table.setMinimumHeight(110)
         self.target_table.setMaximumHeight(260)
         target_box.addWidget(self.target_table)
-        body.addWidget(target_card)
+        body.addWidget(target_card, 1)
         self._render_targets()
 
         event_card, event_box = card()
         heading = QHBoxLayout()
         heading.addWidget(label("运行动态", "SectionTitle"))
-        heading.addWidget(pill("本地历史 + 本次运行", "blue"))
-        heading.addStretch()
+        self.clear_history_button = button("清空记录")
+        self.clear_history_button.clicked.connect(self._clear_history)
+        self.clear_history_button.setEnabled(bool(self.snapshot.events) and not self.registration_worker)
+        heading.addWidget(self.clear_history_button)
         ready_for_run = self._targets_ready()
-        initial_status = self.run_status_text if ready_for_run else (
+        initial_status = self.run_status_text if ready_for_run or self.run_status_text != "就绪" else (
             "请先将目标关联当前选课批次" if self.snapshot.targets else "请先添加教学班和选课批次"
         )
-        self.run_state_label = label(initial_status, "Muted")
-        heading.addWidget(self.run_state_label)
+        self.run_state_label = label(initial_status, "Muted", True)
+        heading.addWidget(self.run_state_label, 1)
         heading.addWidget(label("间隔", "Muted"))
         self.interval_spin = QSpinBox()
         self.interval_spin.setRange(1, 30)
         self.interval_spin.setSuffix(" 秒")
-        self.interval_spin.setValue(1)
+        self.interval_spin.setValue(int(self.registration_worker.task.interval) if self.registration_worker else 1)
+        self.interval_spin.setEnabled(not self.registration_worker)
         self.interval_spin.setFixedWidth(88)
         heading.addWidget(self.interval_spin)
         active = bool(self.registration_worker and self.registration_worker.isRunning())
@@ -803,8 +1129,8 @@ class MainWindow(QMainWindow):
         self.stop_run_button.clicked.connect(self._stop_registration)
         heading.addWidget(self.stop_run_button)
         event_box.addLayout(heading)
-        event_box.addWidget(label("点击“开始提交”后才会发出真实选课请求；系统将按批次开放时间运行。", "Body", True))
-        self.event_table = make_table(["时间", "教学班", "接口提示"], 46)
+        event_box.addWidget(label("开放前也会真实提交。单次选课只提交选中行，开始提交会对每个目标先提交一次。", "Body", True))
+        self.event_table = make_table(["时间", "教学班", "运行提示"], 46)
         self.event_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
         self.event_table.setColumnWidth(0, 165)
         event_box.addWidget(self.event_table, 1)
@@ -814,38 +1140,80 @@ class MainWindow(QMainWindow):
 
     def _render_targets(self) -> None:
         rows = list(self.snapshot.targets.items())
-        latest = {str(entry.get("_teachingClassId") or ""): entry for entry in self.snapshot.events}
         table = self.target_table
         table.clearSpans()
         table.setRowCount(len(rows))
-        active = bool(self.registration_worker and self.registration_worker.isRunning())
-        known = {str(batch.get("code") or "") for batch in self.snapshot.batches}
+        active = self.registration_worker is not None
+        self.add_target.setEnabled(not active and not self.snapshot.target_error)
+        self.clear_targets_button.setEnabled(not active and bool(rows))
+        self.once_target.setEnabled(not active and bool(rows))
+        known = {b.get("code"): available_sources(b) for b in self.snapshot.batches}
         for index, (class_id, batch_code) in enumerate(rows):
-            event = latest.get(class_id, {})
-            table.setItem(index, 0, cell(f"{self.snapshot.course_name(class_id)}\n{class_id}"))
-            batch_item = cell(f"{self.snapshot.batch_name(batch_code)}\n{batch_code}")
+            event = self.latest_events.get(class_id, {})
+            if event.get("_batchCode") and event["_batchCode"] != batch_code:
+                event = {}
+            course_name = self.snapshot.course_name(class_id)
+            title = course_name if course_name == f"教学班 {class_id}" else f"{course_name}\n{class_id}"
+            table.setItem(index, 0, cell(title))
+            source = self.snapshot.sources[class_id]
+            name = SOURCES[source][0] if source in SOURCES else "未知入口"
+            batch_item = cell(f"{self.snapshot.batch_name(batch_code)} · {name}\n{batch_code}")
             batch_font = batch_item.font()
             batch_font.setPointSize(10)
             batch_item.setFont(batch_font)
-            batch_item.setToolTip(batch_code)
+            batch_item.setToolTip(batch_item.text())
             table.setItem(index, 1, batch_item)
             status = self.live_target_states.get(class_id) or (
-                "批次待更新" if batch_code not in known else str(event.get("code") or "—")
+                "批次待更新" if source not in known.get(batch_code, []) else str(event.get("_localState") or event.get("_verification") or event.get("code") or "—")
             )
             table.setItem(index, 2, cell(status))
-            table.setItem(index, 3, cell(str(event.get("msg") or "暂无历史响应")))
+            table.setItem(index, 3, cell(str(event.get("msg") or "暂无历史记录")))
+            # Reuse the controls while status updates arrive, preserving focus and geometry.
+            actions = table.cellWidget(index, 4)
+            if actions:
+                actions.setEnabled(not active)
+                continue
             edit = button("编辑", "subtle")
-            edit.setEnabled(not active)
             edit.clicked.connect(lambda checked=False, value=class_id: self._edit_target(value))
             remove = button("移除", "subtle")
-            remove.setEnabled(not active)
             remove.clicked.connect(lambda checked=False, value=class_id: self._remove_target(value))
-            table.setCellWidget(index, 4, table_action(edit, remove))
+            check = button("检查", "subtle")
+            check.setEnabled(batch_code in known)
+            item = {"teachingClassID": class_id, "electiveBatchCode": batch_code}
+            check.clicked.connect(lambda checked=False, value=item, btn=check: self._check(value, btn))
+            actions = table_action(check, edit, remove)
+            actions.setEnabled(not active)
+            table.setCellWidget(index, 4, actions)
             table.setRowHeight(index, 66)
         if not rows:
             table.setRowCount(1)
             table.setSpan(0, 0, 1, 5)
-            table.setItem(0, 0, cell("尚未添加目标。可在找课页加入课程，或手动添加教学班。"))
+            table.setItem(0, 0, cell(self.snapshot.target_error or "尚未添加目标。可在找课页加入课程，或手动添加教学班。"))
+
+    def _clear_targets(self):
+        if self._busy():
+            return
+        if QMessageBox.question(self, "清空目标",
+                f"移除全部 {len(self.snapshot.targets)} 个本地目标？已选课程和运行记录会保留。",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes:
+            self._commit_targets({}, 2)
+
+    def _clear_history(self):
+        if self._busy():
+            return
+        if QMessageBox.question(self, "清空记录",
+                "永久清空 CLI 和 GUI 共用的 volunteer_response.jsonl？目标和已选课程会保留。",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            clear_history()
+        except (ServiceError, OSError) as error:
+            self._show_service_error(str(error))
+            return
+        self.run_status_text = "就绪"
+        self.refresh()
 
     def _add_manual(self) -> None:
         dialog = TargetDialog(self.snapshot, parent=self)
@@ -874,31 +1242,54 @@ class MainWindow(QMainWindow):
         self._commit_targets(updated, 2)
 
     def _render_events(self, entries: list[dict]) -> None:
-        table = self.event_table
-        ordered = list(reversed(entries))
-        table.setRowCount(len(ordered))
-        for index, event in enumerate(ordered):
-            class_id = str(event.get("_teachingClassId") or "")
-            timestamp = str(event.get("_timestamp") or "").replace("T", " ")[:19]
-            for col, value in enumerate((timestamp, self.snapshot.course_name(class_id), event.get("msg") or "")):
-                table.setItem(index, col, cell(value))
-            table.setRowHeight(index, 46)
+        self.event_table.setRowCount(len(entries))
+        for index, event in enumerate(reversed(entries)):
+            self._write_event(index, event)
+
+    def _write_event(self, index, event):
+        class_id = str(event.get("_teachingClassId") or "")
+        timestamp = str(event.get("_timestamp") or "").replace("T", " ")[:19]
+        message = " · ".join(str(v) for v in (event.get("msg"), event.get("_verification")) if v)
+        for col, value in enumerate((timestamp, self.snapshot.course_name(class_id), message)):
+            self.event_table.setItem(index, col, cell(value))
+        self.event_table.setRowHeight(index, 46)
+
+    def _target_once(self):
+        index = self.target_table.currentRow()
+        if not 0 <= index < len(self.snapshot.targets):
+            QMessageBox.information(self, "单次选课", "请先选中一个目标教学班。")
+            return
+        cid = list(self.snapshot.targets)[index]
+        self._submit_once(self.snapshot.resolve_target(cid), self.snapshot.course_name(cid), from_saved=True)
+
+    def _submit_once(self, target, name, *, from_saved=False):
+        if self._busy():
+            return
+        text = f"{name or '教学班'}  {target.class_id}\n{self.snapshot.batch_name(target.batch)}\n{target.batch}\n\n开放前也会发送真实表单，系统可能受理。确认提交一次？"
+        if QMessageBox.question(self, "单次选课", text, QMessageBox.StandardButton.Yes |
+                                QMessageBox.StandardButton.No, QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes:
+            self.set_page(2)
+            self._run_targets([target], once=True, from_saved=from_saved)
 
     def _start_registration(self) -> None:
-        if self.registration_worker and self.registration_worker.isRunning():
-            return
-        targets = {
-            class_id: {"batch": batch, "details": dict(DEFAULT_TARGET_DETAILS)}
-            for class_id, batch in self.snapshot.targets.items()
-        }
-        if not targets:
+        if not self.snapshot.targets:
             QMessageBox.warning(self, "没有目标", "请先添加教学班。")
             return
         if not self._targets_ready():
             QMessageBox.warning(self, "选课批次待更新", "有目标的批次码不在当前学生资料中，请编辑目标或重新登录刷新批次。")
             return
-        worker = RegistrationWorker(targets, self.interval_spin.value(), self)
+        self._run_targets(list(self.snapshot.saved_targets().values()), from_saved=True)
+
+    def _run_targets(self, targets, *, once=False, from_saved=False):
+        if self._busy():
+            return
+        worker = RegistrationWorker(targets, self.interval_spin.value(), self, once=once,
+                                    student_code=self.snapshot.profile.get("code"), from_saved=from_saved)
+        self.live_target_states.clear()
         self.registration_worker = worker
+        self.clear_history_button.setEnabled(False)
+        self.once_button.setEnabled(False)
+        self.interval_spin.setEnabled(False)
         self.run_paused = False
         self.run_status_text = "正在验证登录…"
         self.run_state_label.setText(self.run_status_text)
@@ -920,8 +1311,11 @@ class MainWindow(QMainWindow):
 
     def _on_submission_event(self, record: dict) -> None:
         self.snapshot.events.append(record)
-        self._render_events(self.snapshot.events)
+        self.latest_events[record["_teachingClassId"]] = record
+        self.event_table.insertRow(0)
+        self._write_event(0, record)
         self._render_targets()
+        self.class_metric.setText(str(len(self.latest_events)))
         self.history_metric.setText(str(len(self.snapshot.events)))
         self.latest_metric.setText(str(record.get("_timestamp") or "")[-8:])
 
@@ -943,7 +1337,11 @@ class MainWindow(QMainWindow):
         if self.registration_worker:
             self.registration_worker.deleteLater()
         self.registration_worker = None
+        self.clear_history_button.setEnabled(bool(self.snapshot.events))
         self.run_paused = False
+        self.interval_spin.setEnabled(True)
+        self.once_button.setEnabled(bool(self.query_rows))
+        self.pause_run_button.setText("暂停")
         self.start_run_button.setEnabled(self._targets_ready())
         self.pause_run_button.setEnabled(False)
         self.stop_run_button.setEnabled(False)
@@ -976,18 +1374,18 @@ class MainWindow(QMainWindow):
         summary, summary_box = card(True)
         row = QHBoxLayout()
         title = QVBoxLayout()
-        title.addWidget(label("已选结果与课表", "SectionTitle"))
+        count = selected_count(self.snapshot.selected_rows)
+        title.addWidget(label(f"已选 {count} 个教学班", "SectionTitle"))
         title.addWidget(label(
             f"最近保存：{file_time(self.snapshot.selected_file)}  ·  {len(self.snapshot.selected_rows)} 条排课记录  ·  {self.snapshot.selected_batch_count} 个批次",
             "Body", True,
         ))
         row.addLayout(title, 1)
-        row.addStretch()
         row.addWidget(pill(f"{self.snapshot.selected_failed_count} 个批次读取失败" if self.snapshot.selected_failed_count else "本地记录已读取", "amber" if self.snapshot.selected_failed_count else "green"), 0, Qt.AlignmentFlag.AlignTop)
         summary_box.addLayout(row)
         body.addWidget(summary)
 
-        tabs = QTabWidget()
+        tabs = self.schedule_tabs = QTabWidget()
         calendar = QWidget()
         calendar_box = QVBoxLayout(calendar)
         controls = QHBoxLayout()
@@ -1014,10 +1412,13 @@ class MainWindow(QMainWindow):
         excel.clicked.connect(lambda: self._generate_export("excel", excel))
         controls.addWidget(excel)
         calendar_box.addLayout(controls)
-        calendar_box.addWidget(label("点击课程格可查看完整名称；每门课程显示在其起始节次。", "Muted"))
+        calendar_box.addWidget(label("课程按实际节次显示，悬停可查看完整安排。", "Muted"))
         self.week_table = make_table(["周一", "周二", "周三", "周四", "周五", "周六", "周日"], 68)
-        self.week_table.setRowCount(13)
-        self.week_table.setVerticalHeaderLabels([f"{n:02d}" for n in range(1, 14)])
+        sections = max([13] + [section_count(b) for b in self.snapshot.batches] +
+                       [int(r["endSection"]) for r in self.snapshot.selected_rows
+                        if str(r.get("endSection")).isdigit() and int(r["endSection"]) <= 48])
+        self.week_table.setRowCount(sections)
+        self.week_table.setVerticalHeaderLabels([f"{n:02d}" for n in range(1, sections + 1)])
         self.week_table.verticalHeader().show()
         self.week_table.verticalHeader().setDefaultSectionSize(68)
         calendar_box.addWidget(self.week_table, 1)
@@ -1028,6 +1429,33 @@ class MainWindow(QMainWindow):
         self.selected_table = make_table(["课程 / 教学班", "教师", "周次", "时间", "地点"], 54)
         selected_box.addWidget(self.selected_table)
         tabs.addTab(selected, "已选清单")
+        lost = QWidget()
+        lost_box = QVBoxLayout(lost)
+        choices = QHBoxLayout()
+        self.lost_batch = QComboBox()
+        for b in self.snapshot.batches:
+            self.lost_batch.addItem(f"{b.get('name')} · {b.get('code')}", b.get("code"))
+        default = self.snapshot.defaults.get("electiveBatchCode")
+        self.lost_batch.setCurrentIndex(max(0, self.lost_batch.findData(default)))
+        choices.addWidget(self.lost_batch, 1)
+        self.lost_view = QComboBox()
+        for value, name in LOST_VIEWS.items():
+            self.lost_view.addItem(name, value)
+        self.lost_view.setCurrentIndex(max(0, self.lost_view.findData(self.snapshot.lost.get("_view"))))
+        choices.addWidget(self.lost_view)
+        reload_lost = button("查询落选课程", "primary")
+        reload_lost.clicked.connect(lambda: self._refresh_lost(reload_lost))
+        reload_lost.setEnabled(bool(self.lost_batch.currentData()))
+        choices.addWidget(reload_lost)
+        lost_box.addLayout(choices)
+        self.lost_note = label("", "Muted", True)
+        lost_box.addWidget(self.lost_note)
+        self.lost_table = make_table(["时间", "课程 / 教学班", "教师", "落选原因"])
+        lost_box.addWidget(self.lost_table)
+        self.lost_batch.currentIndexChanged.connect(self._render_lost)
+        self.lost_view.currentIndexChanged.connect(self._render_lost)
+        self._render_lost()
+        tabs.addTab(lost, "落选课程")
         body.addWidget(tabs, 1)
         self._render_week()
         self._render_selected()
@@ -1035,27 +1463,44 @@ class MainWindow(QMainWindow):
 
     def _render_week(self) -> None:
         table = self.week_table
-        for row in range(13):
+        table.clearSpans()
+        table.clearContents()
+        table.verticalHeader().setDefaultSectionSize(76)
+        for row in range(table.rowCount()):
+            table.setRowHeight(row, 76)
             for col in range(7):
                 table.setItem(row, col, cell(""))
         week = int(self.week_combo.currentData() or 1)
-        grouped: dict[tuple[int, int], list[str]] = {}
+        grouped: dict[tuple[int, int], list[tuple[int, int, str]]] = {}
         for course in self.snapshot.selected_rows:
-            if not week_active(course, week):
+            if not week_active(str(course.get("week") or ""), str(course.get("weekName") or ""), week):
                 continue
             try:
                 day = int(course.get("dayOfWeek")) - 1
                 section = int(course.get("beginSection")) - 1
             except (TypeError, ValueError):
                 continue
-            if not (0 <= day < 7 and 0 <= section < 13):
+            if not (0 <= day < 7 and 0 <= section < table.rowCount()):
                 continue
             name = str(course.get("courseName") or "未命名课程")
-            end = course.get("endSection") or "?"
+            end = str(course.get("endSection") or "")
+            stop = min(table.rowCount(), max(section + 1, int(end) if end.isdecimal() else 0))
+            teacher = str(course.get("teacherName") or "教师待定")
             place = str(course.get("teachingPlace") or "地点待定")
-            grouped.setdefault((section, day), []).append(f"{name}\n{section + 1}-{end}节 · {place}")
-        for (section, day), descriptions in grouped.items():
-            item = cell("\n────\n".join(descriptions), "#234D88")
+            description = f"{name}\n{teacher}\n{place}"
+            for period in range(section, stop):
+                grouped.setdefault((period, day), []).append((section, stop, description))
+        for (section, day), meetings in sorted(grouped.items()):
+            if grouped.get((section - 1, day)) == meetings:
+                continue
+            stop = section + 1
+            while grouped.get((stop, day)) == meetings:
+                stop += 1
+            if stop > section + 1:
+                table.setSpan(section, day, stop - section, 1)
+            descriptions = [f"{text}\n第 {start + 1}–{end} 节" for start, end, text in meetings]
+            item = cell("\n\n".join(text for _, _, text in meetings), "#234D88")
+            item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             item.setToolTip("\n\n".join(descriptions))
             item.setBackground(QColor("#EAF3FF"))
             table.setItem(section, day, item)
@@ -1074,6 +1519,36 @@ class MainWindow(QMainWindow):
             for col, value in enumerate(fields):
                 table.setItem(index, col, cell(value))
             table.setRowHeight(index, 58)
+
+    def _render_lost(self):
+        result = self.snapshot.lost
+        current = (result.get("_batchCode") == self.lost_batch.currentData()
+                   and result.get("_view") == self.lost_view.currentData())
+        rows = result.get("dataList") if current else []
+        rows = [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+        self.lost_note.setText(
+            f"{file_time(self.snapshot.lost_file)} · {len(rows)} 条落选记录 · 查询不会确认已读"
+            if current else "请选择轮次和范围后查询。此操作不会将落选提醒标为已读。"
+        )
+        self.lost_table.setRowCount(len(rows))
+        if current and result.get("_warning"):
+            self.lost_note.setText(str(result["_warning"]))
+        for i, row in enumerate(rows):
+            title = f"{row.get('courseName') or '—'}\n{row.get('teachingClassID') or ''}"
+            for col, value in enumerate((row.get("deleteOperateTime"), title, row.get("teacherName"), row.get("deleteOperateTypeName"))):
+                self.lost_table.setItem(i, col, cell(value))
+            self.lost_table.setRowHeight(i, 62)
+
+    def _refresh_lost(self, btn):
+        code = self.lost_batch.currentData()
+        view = self.lost_view.currentData()
+        def done(result):
+            self.session_verified = True
+            self.refresh()
+            self.schedule_tabs.setCurrentIndex(2)
+            self.lost_batch.setCurrentIndex(self.lost_batch.findData(code))
+            self._render_lost()
+        self._start_job(lambda: query_unsuccessful(code, view), done, btn)
 
     def _refresh_selected_online(self, control: QPushButton) -> None:
         self.statusBar().showMessage("正在按批次查询已选课程…")

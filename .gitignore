@@ -14,3 +14,6 @@ index.html
 gui_preview*.png
 __pycache__/
 gui_target_details.json
+course_options.json
+course_sources.json
+.registration.lock

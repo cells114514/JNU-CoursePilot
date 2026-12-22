@@ -17,11 +17,10 @@
 from __future__ import annotations
 
 import argparse
-import json
 import hashlib
+import json
 import os
 import platform
-import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -30,12 +29,11 @@ from typing import Any, Iterable
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A3, A4, landscape
 from reportlab.pdfbase import pdfmetrics
-from reportlab.pdfbase.ttfonts import TTFont, TTFError
+from reportlab.pdfbase.ttfonts import TTFError, TTFont
 from reportlab.pdfgen import canvas
 
+from schedule import DEFAULT_RESULTS_DIR, latest_input_file
 
-BASE_DIR = Path(__file__).resolve().parent
-DEFAULT_RESULTS_DIR = BASE_DIR / "selected_results"
 DEFAULT_OUTPUT = DEFAULT_RESULTS_DIR / "course_schedule.pdf"
 
 DAY_NAMES = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
@@ -301,16 +299,6 @@ def load_courses(input_path: Path) -> list[CourseSlot]:
     return courses
 
 
-def latest_input_file() -> Path:
-    candidates = sorted(DEFAULT_RESULTS_DIR.glob("selected_courses_*.json"))
-    if not candidates:
-        raise FileNotFoundError(
-            "未找到 selected_results/selected_courses_*.json，"
-            "请先运行 query_selected.py，或在命令行中显式传入 JSON 路径。"
-        )
-    return candidates[-1]
-
-
 def wrap_text(text: str, font_name: str, font_size: float, max_width: float) -> list[str]:
     """按实际字体宽度逐字换行，适合中文和中英混排。"""
 
@@ -418,7 +406,7 @@ def assign_tracks(slots: list[CourseSlot]) -> dict[int, tuple[int, int]]:
 
         # 当前列数是最终列数；前面已分配的课程需要同步到最终宽度。
         final_track_count = len(track_ends)
-        for index, slot in day_slots:
+        for index, _slot in day_slots:
             track, _ = result[index]
             result[index] = (track, final_track_count)
     return result
@@ -560,19 +548,23 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def export_pdf(input_json: Path | None = None, output: Path = DEFAULT_OUTPUT, page_size: str = "a4"):
+    input_path = (input_json or latest_input_file()).resolve()
+    output_path = output.resolve()
+    if not input_path.exists():
+        raise FileNotFoundError(f"找不到输入 JSON：{input_path}")
+
+    slots = load_courses(input_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    draw_schedule(output_path, slots, page_size)
+    return output_path, len(slots)
+
+
 def main() -> int:
     args = parse_args()
     try:
-        input_path = (args.input_json or latest_input_file()).resolve()
-        output_path = args.output.resolve()
-        if not input_path.exists():
-            raise FileNotFoundError(f"找不到输入 JSON：{input_path}")
-
-        slots = load_courses(input_path)
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        draw_schedule(output_path, slots, args.page_size)
-
-        print(f"已导出 {len(slots)} 门课程到：{output_path}")
+        output_path, count = export_pdf(args.input_json, args.output, args.page_size)
+        print(f"已导出 {count} 门课程到：{output_path}")
         print(f"页面：横向 {args.page_size.upper()}，单页课表")
         return 0
     except (FileNotFoundError, json.JSONDecodeError, OSError, RuntimeError, ValueError) as error:
