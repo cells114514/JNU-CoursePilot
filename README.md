@@ -4,6 +4,16 @@
 
 **只想查课或检查资格时，使用 `query_course.py` 或 `jwxk.py --check`。无参数运行 `jwxk.py` 会启动真实选课任务。**
 
+## 从旧版升级
+
+原来的三步仍然适用。已有有效会话和目标清单时，可直接从第 3 步开始。
+
+1. 运行 `python get_cookies.py`，在 Chrome 中完成登录。
+2. 在 `course_batch.json` 中填写教学班 ID 和对应批次码，或在 GUI 中添加目标。使用已有目标时无需执行 `--switch` 或 `--add`。
+3. 核对目标后运行 `python jwxk.py`，按 Ctrl+C 停止。**开放前每次启动都会对每个未开放目标真实提交一次**，明确被拒后等待开放。已核实选中或结果待核实的目标会退出本次循环。
+
+`cli.py` 是各命令共用的辅助模块，无需单独运行。可用 `python jwxk.py --help` 查看选课参数，不会发送请求。其他变化见[更新日志](CHANGELOG.md)。
+
 ## 运行环境
 
 - 使用 Python 3.9 或以上版本。桌面版需安装与所选 Python 版本兼容的 PySide6。
@@ -214,6 +224,7 @@ python gui.py
 | `login.py`、`jnu_service.py` | 手动登录、会话校验、教务请求和结果保存 |
 | `registration.py` | 目标读写、互斥、提交调度和结果核实 |
 | `local_data.py`、`schedule.py` | 本地查询结果、目标匹配、课表文件选择及教学周判断 |
-| `get_cookies.py`、`query_course.py`、`query_selected.py`、`jwxk.py`、`cli.py` | 命令行参数和输出 |
+| `get_cookies.py`、`query_course.py`、`query_selected.py`、`jwxk.py` | 分别用于登录、查课、查询已选与落选、检查与提交选课 |
+| `cli.py` | 共用的轮次展示、默认批次读取、异常处理和退出码管理，无独立启动入口 |
 | `gui.py`、`gui_workers.py` | 桌面交互、后台任务与进度展示 |
 | `export_schedule_pdf.py`、`export_schedule_excel.py` | 共用的课表导出函数和对应命令行入口 |
