@@ -16,6 +16,7 @@ from PySide6.QtCore import (
     Qt,
     QTimer,
     QUrl,
+    Signal,
 )
 from PySide6.QtGui import QColor, QDesktopServices, QFontDatabase
 from PySide6.QtWidgets import (
@@ -79,7 +80,7 @@ from jnu_service import (
 )
 from local_data import Snapshot
 from registration import Target, clear_history, save_targets
-from schedule import week_active
+from schedule import meeting_time, meeting_weeks, plan_schedule
 
 STYLE = """
 QWidget { background: #F4F7FB; color: #1C2B45; font-family: "Microsoft YaHei UI"; font-size: 13px; }
@@ -174,8 +175,91 @@ def card(soft: bool = False) -> tuple[QFrame, QVBoxLayout]:
     return frame, layout
 
 
-def make_table(headers: list[str], row_height: int = 52) -> QTableWidget:
-    table = QTableWidget(0, len(headers))
+class TargetTable(QTableWidget):
+    rowMoved = Signal(int, int)
+
+    def __init__(self, rows, columns):
+        super().__init__(rows, columns)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.origin = None
+        self.marker = QFrame(self.viewport())
+        self.marker.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.marker.setStyleSheet("background: #246BCE; border: none;")
+        self.marker.hide()
+        self.scroll_timer = QTimer(self)
+        self.scroll_timer.setInterval(35)
+        self.scroll_timer.timeout.connect(self._scroll_drag)
+
+    def mousePressEvent(self, event):
+        self._cancel_drag()
+        super().mousePressEvent(event)
+        pos = event.position().toPoint()
+        if (event.button() == Qt.MouseButton.LeftButton and self.dragEnabled()
+                and self.rowAt(pos.y()) >= 0 and self.columnAt(pos.x()) != self.columnCount() - 1):
+            self.origin = pos
+            self.source_row = self.rowAt(pos.y())
+
+    def mouseMoveEvent(self, event):
+        if self.origin is None or not event.buttons() & Qt.MouseButton.LeftButton:
+            return super().mouseMoveEvent(event)
+        pos = event.position().toPoint()
+        if not self.scroll_timer.isActive():
+            if (pos - self.origin).manhattanLength() < QApplication.startDragDistance():
+                return
+            self.viewport().setCursor(Qt.CursorShape.ClosedHandCursor)
+            self.scroll_timer.start()
+        self.drag_y = pos.y()
+        self._show_gap()
+
+    def _scroll_drag(self):
+        height = self.viewport().height()
+        if self.drag_y < 22 or self.drag_y >= height - 22:
+            bar = self.verticalScrollBar()
+            bar.setValue(bar.value() + (-12 if self.drag_y < 22 else 12))
+            self._show_gap()
+
+    def _show_gap(self):
+        view = self.viewport()
+        y = max(0, min(self.drag_y, view.height() - 1))
+        row = self.rowAt(y)
+        if row < 0:
+            row = self.rowCount() - 1
+        top = self.rowViewportPosition(row)
+        below = y >= top + self.rowHeight(row) / 2
+        self.gap = row + int(below)
+        edge = top + self.rowHeight(row) if below else top
+        self.marker.setGeometry(0, max(0, min(edge - 2, view.height() - 3)), view.width(), 3)
+        self.marker.show()
+        self.marker.raise_()
+
+    def _cancel_drag(self):
+        self.origin = None
+        self.scroll_timer.stop()
+        self.marker.hide()
+        self.viewport().unsetCursor()
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Escape:
+            self._cancel_drag()
+        else:
+            super().keyPressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        pos = event.position().toPoint()
+        move = (self.scroll_timer.isActive() and event.button() == Qt.MouseButton.LeftButton
+                and self.viewport().rect().contains(pos))
+        if move:
+            self.drag_y = pos.y()
+            self._show_gap()
+            dest = self.gap - int(self.gap > self.source_row)
+        self._cancel_drag()
+        super().mouseReleaseEvent(event)
+        if move and dest != self.source_row:
+            self.rowMoved.emit(self.source_row, dest)
+
+
+def make_table(headers: list[str], row_height: int = 52, *, table_type=QTableWidget) -> QTableWidget:
+    table = table_type(0, len(headers))
     table.setHorizontalHeaderLabels(headers)
     table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
     table.verticalHeader().hide()
@@ -571,6 +655,8 @@ class MainWindow(QMainWindow):
         return True
 
     def _rebuild_pages(self) -> None:
+        self.preview_rows, self.conflicts = plan_schedule(self.snapshot.selected_rows, self.snapshot.target_rows)
+        self.scheduled_ids = {str(r.get("teachingClassID")) for r in self.preview_rows}
         while self.stack.count():
             old = self.stack.widget(0)
             self.stack.removeWidget(old)
@@ -1065,6 +1151,12 @@ class MainWindow(QMainWindow):
                               if event.get("_teachingClassId")}
         latest_time = str(self.snapshot.events[-1].get("_timestamp") or "")[-8:] if self.snapshot.events else "—"
         metrics.addWidget(self._metric("目标教学班", str(len(self.snapshot.targets)), "来自 course_batch.json"))
+        self.credits = self.snapshot.target_credits()
+        known_credits = [value for value in self.credits.values() if value is not None]
+        missing = len(self.credits) - len(known_credits)
+        total = format(sum(known_credits), "f") if known_credits else "0" if not missing else "—"
+        note = f"有 {missing} 个教学班学分未知" if missing else "按目标教学班合计"
+        metrics.addWidget(self._metric("目标总学分" if not missing else "目标已知学分", total, note))
         metrics.addWidget(self._metric("运行记录", str(len(self.snapshot.events)), "含本地状态和提交响应"))
         metrics.addWidget(self._metric("涉及教学班", str(len(self.latest_events)), "来自运行记录"))
         metrics.addWidget(self._metric("最近记录时间", latest_time, "来自本地历史日志"))
@@ -1073,6 +1165,7 @@ class MainWindow(QMainWindow):
         target_card, target_box = card()
         top = QHBoxLayout()
         top.addWidget(label("目标课程", "SectionTitle"))
+        top.addWidget(label("拖动行调整提交顺序", "Muted"))
         top.addStretch()
         self.clear_targets_button = button("清空目标")
         self.clear_targets_button.clicked.connect(self._clear_targets)
@@ -1084,8 +1177,10 @@ class MainWindow(QMainWindow):
         self.add_target.clicked.connect(self._add_manual)
         top.addWidget(self.add_target)
         target_box.addLayout(top)
-        self.target_table = make_table(["课程 / 教学班", "选课轮次", "状态 / 响应码", "最近提示", "操作"], 54)
-        for col, width in {1: 282, 2: 126, 4: 174}.items():
+        self.target_table = make_table(["课程 / 教学班", "学分", "选课轮次", "状态 / 响应码", "最近提示", "操作"], 54, table_type=TargetTable)
+        self.target_table.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self.target_table.rowMoved.connect(self._move_target)
+        for col, width in {1: 58, 2: 260, 3: 126, 5: 174}.items():
             self.target_table.horizontalHeader().setSectionResizeMode(col, QHeaderView.ResizeMode.Fixed)
             self.target_table.setColumnWidth(col, width)
         self.target_table.setMinimumHeight(110)
@@ -1138,12 +1233,22 @@ class MainWindow(QMainWindow):
         self._render_events(self.snapshot.events)
         return page
 
+    def _move_target(self, source: int, dest: int) -> None:
+        rows = list(self.snapshot.targets.items())
+        cid, batch = rows.pop(source)
+        rows.insert(dest, (cid, batch))
+        if self._commit_targets(dict(rows), 2) and cid in self.snapshot.targets:
+            self.target_table.selectRow(list(self.snapshot.targets).index(cid))
+            self.target_table.scrollToItem(self.target_table.currentItem())
+            self.statusBar().showMessage("已保存目标课程顺序，运行时将按此顺序提交。", 4000)
+
     def _render_targets(self) -> None:
         rows = list(self.snapshot.targets.items())
         table = self.target_table
         table.clearSpans()
         table.setRowCount(len(rows))
         active = self.registration_worker is not None
+        table.setDragEnabled(len(rows) > 1 and not active and not self.snapshot.target_error)
         self.add_target.setEnabled(not active and not self.snapshot.target_error)
         self.clear_targets_button.setEnabled(not active and bool(rows))
         self.once_target.setEnabled(not active and bool(rows))
@@ -1154,7 +1259,15 @@ class MainWindow(QMainWindow):
                 event = {}
             course_name = self.snapshot.course_name(class_id)
             title = course_name if course_name == f"教学班 {class_id}" else f"{course_name}\n{class_id}"
-            table.setItem(index, 0, cell(title))
+            if details := self.conflicts.get(class_id):
+                item = cell(f"时间冲突 · {title}", "#BD2639")
+                item.setToolTip(title + "\n\n" + "\n\n".join(sorted(details)))
+            elif class_id not in self.scheduled_ids:
+                item = cell(f"排课未知 · {title}", "#946112")
+                item.setToolTip(title + "\n缺少上课时间，无法检查冲突。请在找课页查询该教学班。")
+            else:
+                item = cell(title)
+            table.setItem(index, 0, item)
             source = self.snapshot.sources[class_id]
             name = SOURCES[source][0] if source in SOURCES else "未知入口"
             batch_item = cell(f"{self.snapshot.batch_name(batch_code)} · {name}\n{batch_code}")
@@ -1162,14 +1275,18 @@ class MainWindow(QMainWindow):
             batch_font.setPointSize(10)
             batch_item.setFont(batch_font)
             batch_item.setToolTip(batch_item.text())
-            table.setItem(index, 1, batch_item)
+            credit = self.credits[class_id]
+            credit_item = cell(format(credit, "f") if credit is not None else "—")
+            credit_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            table.setItem(index, 1, credit_item)
+            table.setItem(index, 2, batch_item)
             status = self.live_target_states.get(class_id) or (
                 "批次待更新" if source not in known.get(batch_code, []) else str(event.get("_localState") or event.get("_verification") or event.get("code") or "—")
             )
-            table.setItem(index, 2, cell(status))
-            table.setItem(index, 3, cell(str(event.get("msg") or "暂无历史记录")))
+            table.setItem(index, 3, cell(status))
+            table.setItem(index, 4, cell(str(event.get("msg") or "暂无历史记录")))
             # Reuse the controls while status updates arrive, preserving focus and geometry.
-            actions = table.cellWidget(index, 4)
+            actions = table.cellWidget(index, 5)
             if actions:
                 actions.setEnabled(not active)
                 continue
@@ -1183,11 +1300,11 @@ class MainWindow(QMainWindow):
             check.clicked.connect(lambda checked=False, value=item, btn=check: self._check(value, btn))
             actions = table_action(check, edit, remove)
             actions.setEnabled(not active)
-            table.setCellWidget(index, 4, actions)
+            table.setCellWidget(index, 5, actions)
             table.setRowHeight(index, 66)
         if not rows:
             table.setRowCount(1)
-            table.setSpan(0, 0, 1, 5)
+            table.setSpan(0, 0, 1, table.columnCount())
             table.setItem(0, 0, cell(self.snapshot.target_error or "尚未添加目标。可在找课页加入课程，或手动添加教学班。"))
 
     def _clear_targets(self):
@@ -1392,12 +1509,8 @@ class MainWindow(QMainWindow):
         controls.addWidget(label("教学周", "SectionTitle"))
         self.week_combo = QComboBox()
         self.week_combo.view().setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
-        active_weeks = [
-            len(str(record.get("week") or "").rstrip("0"))
-            for record in self.snapshot.selected_rows
-            if set(str(record.get("week") or "")) <= {"0", "1"}
-        ]
-        for week in range(1, min(52, max([18, *active_weeks])) + 1):
+        last_week = max((max(meeting_weeks(r), default=0) for r in self.preview_rows), default=0)
+        for week in range(1, max(18, last_week) + 1):
             self.week_combo.addItem(f"第 {week} 周", week)
         self.week_combo.currentIndexChanged.connect(self._render_week)
         controls.addWidget(self.week_combo)
@@ -1412,11 +1525,10 @@ class MainWindow(QMainWindow):
         excel.clicked.connect(lambda: self._generate_export("excel", excel))
         controls.addWidget(excel)
         calendar_box.addLayout(controls)
-        calendar_box.addWidget(label("课程按实际节次显示，悬停可查看完整安排。", "Muted"))
+        calendar_box.addWidget(label("蓝色为已选，绿色为未选目标。悬停查看详情，导出仅含已选课程。", "Muted"))
         self.week_table = make_table(["周一", "周二", "周三", "周四", "周五", "周六", "周日"], 68)
         sections = max([13] + [section_count(b) for b in self.snapshot.batches] +
-                       [int(r["endSection"]) for r in self.snapshot.selected_rows
-                        if str(r.get("endSection")).isdigit() and int(r["endSection"]) <= 48])
+                       [time[2] for r in self.preview_rows if (time := meeting_time(r))])
         self.week_table.setRowCount(sections)
         self.week_table.setVerticalHeaderLabels([f"{n:02d}" for n in range(1, sections + 1)])
         self.week_table.verticalHeader().show()
@@ -1471,25 +1583,20 @@ class MainWindow(QMainWindow):
             for col in range(7):
                 table.setItem(row, col, cell(""))
         week = int(self.week_combo.currentData() or 1)
-        grouped: dict[tuple[int, int], list[tuple[int, int, str]]] = {}
-        for course in self.snapshot.selected_rows:
-            if not week_active(str(course.get("week") or ""), str(course.get("weekName") or ""), week):
+        grouped: dict[tuple[int, int], list[tuple[int, int, str, bool]]] = {}
+        for course in self.preview_rows:
+            time = meeting_time(course)
+            if not time or week not in meeting_weeks(course):
                 continue
-            try:
-                day = int(course.get("dayOfWeek")) - 1
-                section = int(course.get("beginSection")) - 1
-            except (TypeError, ValueError):
-                continue
-            if not (0 <= day < 7 and 0 <= section < table.rowCount()):
-                continue
+            day, start, stop = time
+            day -= 1
+            section = start - 1
             name = str(course.get("courseName") or "未命名课程")
-            end = str(course.get("endSection") or "")
-            stop = min(table.rowCount(), max(section + 1, int(end) if end.isdecimal() else 0))
             teacher = str(course.get("teacherName") or "教师待定")
             place = str(course.get("teachingPlace") or "地点待定")
             description = f"{name}\n{teacher}\n{place}"
             for period in range(section, stop):
-                grouped.setdefault((period, day), []).append((section, stop, description))
+                grouped.setdefault((period, day), []).append((section, stop, description, bool(course.get("_pending"))))
         for (section, day), meetings in sorted(grouped.items()):
             if grouped.get((section - 1, day)) == meetings:
                 continue
@@ -1498,12 +1605,36 @@ class MainWindow(QMainWindow):
                 stop += 1
             if stop > section + 1:
                 table.setSpan(section, day, stop - section, 1)
-            descriptions = [f"{text}\n第 {start + 1}–{end} 节" for start, end, text in meetings]
-            item = cell("\n\n".join(text for _, _, text in meetings), "#234D88")
-            item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            item.setToolTip("\n\n".join(descriptions))
-            item.setBackground(QColor("#EAF3FF"))
-            table.setItem(section, day, item)
+            descriptions = []
+            for start, end, text, pending in meetings:
+                state = "未选目标" if pending else "已选"
+                descriptions.append(f"{state} · {text}\n第 {start + 1}–{end} 节")
+            tooltip = "\n\n".join(descriptions)
+            if len(meetings) == 1:
+                _, _, text, pending = meetings[0]
+                item = cell(text, "#14643E" if pending else "#234D88")
+                item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                item.setToolTip(tooltip)
+                item.setBackground(QColor("#DDF7E8" if pending else "#EAF3FF"))
+                table.setItem(section, day, item)
+                continue
+
+            # Keep both colors visible even for a single overlapping period.
+            stack = QWidget()
+            layout = QVBoxLayout(stack)
+            layout.setContentsMargins(0, 0, 0, 0)
+            layout.setSpacing(1)
+            for _, _, text, pending in meetings:
+                entry = QLabel(text.splitlines()[0])
+                entry.setTextFormat(Qt.TextFormat.PlainText)
+                entry.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                entry.setMinimumWidth(0)
+                entry.setStyleSheet("background: #DDF7E8; color: #14643E" if pending
+                                    else "background: #EAF3FF; color: #234D88")
+                layout.addWidget(entry)
+            stack.setToolTip(tooltip)
+            table.setRowHeight(section, max(table.rowHeight(section), 32 * len(meetings)))
+            table.setCellWidget(section, day, stack)
 
     def _render_selected(self) -> None:
         table = self.selected_table

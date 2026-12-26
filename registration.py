@@ -70,7 +70,7 @@ def load_targets():
 def save_targets(targets, *, expected=None):
     # Serialize both configuration files with submissions. Keep the legacy ID -> batch mapping.
     with submission_lock():
-        if expected is not None and expected != load_targets():
+        if expected is not None and list(expected.items()) != list(load_targets().items()):
             raise ServiceError("目标已被其他窗口修改，请刷新本地数据再编辑。")
         sources = {
             t.class_id: {"source": t.source, "batch": t.batch} for t in targets.values() if t.source != "QXKC"

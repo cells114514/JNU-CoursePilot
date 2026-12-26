@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -18,11 +19,11 @@ def _latest(directory: str, pattern: str) -> Path | None:
     return max(files, key=lambda path: path.stat().st_mtime) if files else None
 
 
-def target_names(targets):
-    names = {}
+def target_courses(targets):
+    matches = {}
     paths = (ROOT / "query_results").glob("course_query_*.json")
     for path in sorted(paths, key=lambda p: p.stat().st_mtime_ns, reverse=True):
-        if len(names) == len(targets):
+        if len(matches) == len(targets):
             break
         data = read_json(path, {})
         if isinstance(data, list):
@@ -37,9 +38,9 @@ def target_names(targets):
             continue
         for row in rows:
             cid = row["teachingClassID"]
-            if cid in targets and row["electiveBatchCode"] == targets[cid] and row.get("courseName"):
-                names.setdefault(cid, str(row["courseName"]))
-    return names
+            if cid in targets and row["electiveBatchCode"] == targets[cid]:
+                matches.setdefault(cid, row)
+    return matches
 
 
 @dataclass
@@ -47,7 +48,7 @@ class Snapshot:
     profile: dict[str, Any] = field(default_factory=dict)
     batches: list[dict[str, Any]] = field(default_factory=list)
     targets: dict[str, str] = field(default_factory=dict)
-    names: dict[str, str] = field(default_factory=dict)
+    target_rows: dict[str, dict] = field(default_factory=dict)
     sources: dict[str, str] = field(default_factory=dict)
     target_error: str = ""
     defaults: dict[str, Any] = field(default_factory=dict)
@@ -154,7 +155,7 @@ class Snapshot:
             profile=profile,
             batches=batches,
             targets=targets,
-            names=target_names(targets),
+            target_rows=target_courses(targets),
             target_error=target_error,
             defaults=defaults,
             config_error=config_error,
@@ -235,9 +236,20 @@ class Snapshot:
                 return str(batch.get("name") or batch.get("typeName") or "未命名批次")
         return "未知批次"
 
+    def target_credits(self) -> dict[str, Decimal | None]:
+        credits = {}
+        for cid in self.targets:
+            raw = self.target_rows.get(cid, {}).get("credit")
+            try:
+                value = Decimal(str(raw))
+            except InvalidOperation:
+                value = None
+            credits[cid] = value if value is not None and value.is_finite() and value >= 0 else None
+        return credits
+
     def course_name(self, class_id: str) -> str:
-        if class_id in self.names:
-            return self.names[class_id]
+        if name := self.target_rows.get(class_id, {}).get("courseName"):
+            return str(name)
         for row in (*self.query_rows, *self.selected_rows):
             if class_id in self.targets and row.get("electiveBatchCode") not in (None, "", self.targets[class_id]):
                 continue
